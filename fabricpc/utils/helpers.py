@@ -42,6 +42,6 @@ def validate_ln_eps(name: str, value: float) -> float:
 
     Returns the value cast to float.
     """
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0.0:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not jnp.isfinite(value) or value <= 0.0:
         raise ValueError(f"{name} must be a positive float, got {value!r}")
     return float(value)
