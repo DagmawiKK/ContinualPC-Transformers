@@ -1,5 +1,5 @@
 """Pre-LN multi-head self-attention with residual connection.
-    z' = z + Dropout(Attn(LN(z)))
+z' = z + Dropout(Attn(LN(z)))
 """
 
 from typing import Dict, Tuple
@@ -93,7 +93,7 @@ class MhaResidualNode(NodeBase):
         return NodeParams(weights, biases)
 
     @staticmethod
-    def forward(params, inputs, state, node_info):
+    def predict(params, inputs, state, node_info):
         x = inputs[next(k for k in inputs if k.endswith(":in"))]
         skip_key = next((k for k in inputs if k.endswith(":skip")), None)
         skip = inputs[skip_key] if skip_key else x
@@ -140,8 +140,4 @@ class MhaResidualNode(NodeBase):
         mha = apply_dropout_mask(mha, inputs)
 
         z_mu = skip + mha
-        error = state.z_latent - z_mu
-
-        state = state._replace(z_mu=z_mu, error=error)
-        state = node_info.node_class.energy_functional(state, node_info)
-        return jnp.sum(state.energy), state
+        return z_mu, None

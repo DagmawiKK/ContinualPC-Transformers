@@ -81,7 +81,7 @@ class LnMlp1Node(NodeBase):
         return NodeParams(weights, biases)
 
     @staticmethod
-    def forward(params, inputs, state, node_info):
+    def predict(params, inputs, state, node_info):
         x = inputs[next(k for k in inputs if k.endswith(":in"))]
         cfg = node_info.node_config
         x_norm = layernorm(
@@ -95,7 +95,4 @@ class LnMlp1Node(NodeBase):
         act_obj = node_info.activation
         z_mu = apply_dropout_mask(type(act_obj).forward(h, act_obj.config), inputs)
 
-        error = state.z_latent - z_mu
-        state = state._replace(pre_activation=h, z_mu=z_mu, error=error)
-        state = node_info.node_class.energy_functional(state, node_info)
-        return jnp.sum(state.energy), state
+        return z_mu, h

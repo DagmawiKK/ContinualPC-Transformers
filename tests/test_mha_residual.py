@@ -6,6 +6,8 @@ import jax
 import jax.numpy as jnp
 import pytest
 
+from conftest import forward_energy
+
 from fabricpc.core.activations import IdentityActivation
 from fabricpc.core.energy import GaussianEnergy
 from fabricpc.core.initializers import NormalInitializer, XavierInitializer
@@ -25,7 +27,6 @@ def _make_state(key, batch_size=B, node_shape=(L, D)):
         z_mu=zeros,
         error=zeros,
         energy=jnp.zeros(batch_size),
-        pre_activation=zeros,
         latent_grad=zeros,
     )
 
@@ -65,7 +66,7 @@ def _forward(node_cls, params, inputs, state, config, node_shape=(L, D)):
     node_info = _make_node_info(
         node_cls, config, node_shape=node_shape, in_edges=tuple(inputs.keys())
     )
-    return node_cls.forward(params, inputs, state, node_info)
+    return forward_energy(node_cls, params, inputs, state, node_info)
 
 
 def _assert_identical(a, b):

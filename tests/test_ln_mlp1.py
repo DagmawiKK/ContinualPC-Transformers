@@ -6,6 +6,8 @@ import jax
 import jax.numpy as jnp
 import pytest
 
+from conftest import forward_energy
+
 from fabricpc.core.activations import GeluActivation, IdentityActivation
 from fabricpc.core.energy import GaussianEnergy
 from fabricpc.core.initializers import KaimingInitializer, NormalInitializer
@@ -25,7 +27,6 @@ def _make_state(key, batch_size=B, node_shape=(L, FF)):
         z_mu=zeros,
         error=zeros,
         energy=jnp.zeros(batch_size),
-        pre_activation=zeros,
         latent_grad=zeros,
     )
 
@@ -68,7 +69,12 @@ def _forward(node_cls, params, inputs, state, config, activation=None):
         activation=activation,
         in_edges=tuple(inputs.keys()),
     )
-    return node_cls.forward(params, inputs, state, node_info)
+    return forward_energy(node_cls, params, inputs, state, node_info)
+
+
+def _predict_aux(params, inputs, state, config):
+    info = _make_node_info(NewMLP1, config, in_edges=tuple(inputs))
+    return NewMLP1.predict(params, inputs, state, info)[1]
 
 
 def _pre_gelu(x, params, eps):
@@ -142,7 +148,10 @@ class TestVisionEquivalence:
 
         _assert_identical(state_old.z_mu, state_new.z_mu)
         _assert_identical(state_old.energy, state_new.energy)
-        _assert_identical(state_old.pre_activation, state_new.pre_activation)
+        _assert_identical(
+            _predict_aux(old_params, inputs, state, old_cfg),
+            _predict_aux(new_params, inputs, state, new_cfg),
+        )
         _assert_identical(energy_old, energy_new)
 
 
@@ -160,7 +169,7 @@ class TestShape:
 
         assert x.shape == (B, L, D)
         assert new_state.z_mu.shape == (B, L, FF)
-        assert new_state.pre_activation.shape == (B, L, FF)
+        assert _predict_aux(params, {"src->mlp1:in": x}, state, cfg).shape == (B, L, FF)
         assert new_state.error.shape == (B, L, FF)
 
 
@@ -181,8 +190,13 @@ class TestGelu:
         )
 
         assert not jnp.allclose(gelu_state.z_mu, linear_state.z_mu, atol=1e-6)
-        _assert_identical(gelu_state.z_mu, jax.nn.gelu(gelu_state.pre_activation))
-        _assert_identical(linear_state.z_mu, linear_state.pre_activation)
+        _assert_identical(
+            gelu_state.z_mu,
+            jax.nn.gelu(_predict_aux(params, {"src->mlp1:in": x}, state, cfg)),
+        )
+        _assert_identical(
+            linear_state.z_mu, _predict_aux(params, {"src->mlp1:in": x}, state, cfg)
+        )
 
 
 class TestDropout:
@@ -214,12 +228,13 @@ class TestDropout:
         _assert_identical(zeros.z_mu, jnp.zeros_like(zeros.z_mu))
         _assert_identical(ones.z_mu, plain.z_mu)
         assert not jnp.allclose(
-            zeros.pre_activation, jnp.zeros_like(zeros.pre_activation)
+            _predict_aux(params, {"src->mlp1:in": x}, state, cfg),
+            jnp.zeros_like(_predict_aux(params, {"src->mlp1:in": x}, state, cfg)),
         )
 
 
-class TestPreActivation:
-    def test_stores_h_before_gelu(self):
+class TestPredictionAux:
+    def test_exposes_h_before_gelu(self):
         node = NewMLP1(shape=(L, FF), name="t", embed_dim=D, ff_dim=FF, ln_eps=1e-6)
         cfg = dict(node._extra_config)
         key = jax.random.PRNGKey(6)
@@ -238,9 +253,11 @@ class TestPreActivation:
             cfg,
         )
 
-        _assert_identical(new_state.pre_activation, h)
+        _assert_identical(_predict_aux(params, {"src->mlp1:in": x}, state, cfg), h)
         _assert_identical(new_state.z_mu, jnp.zeros_like(h))
-        assert not jnp.allclose(new_state.pre_activation, new_state.z_mu)
+        assert not jnp.allclose(
+            _predict_aux(params, {"src->mlp1:in": x}, state, cfg), new_state.z_mu
+        )
 
 
 class TestLnEps:

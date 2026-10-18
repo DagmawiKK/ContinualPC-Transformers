@@ -63,7 +63,7 @@ class Mlp2ResidualNode(NodeBase):
         return NodeParams(weights, {"b_ff2": jnp.zeros((embed_dim,))})
 
     @staticmethod
-    def forward(params, inputs, state, node_info):
+    def predict(params, inputs, state, node_info):
         mlp1_in = next(val for key, val in inputs.items() if key.endswith(":in"))
         res_in = next(val for key, val in inputs.items() if key.endswith(":residual"))
 
@@ -71,7 +71,4 @@ class Mlp2ResidualNode(NodeBase):
         mlp2 = apply_dropout_mask(mlp2, inputs)
         z_mu = res_in + mlp2
 
-        error = state.z_latent - z_mu
-        state = state._replace(z_mu=z_mu, error=error)
-        state = node_info.node_class.energy_functional(state, node_info)
-        return jnp.sum(state.energy), state
+        return z_mu, None
