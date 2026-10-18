@@ -6,6 +6,8 @@ import jax
 import jax.numpy as jnp
 import pytest
 
+from conftest import forward_energy
+
 from fabricpc.core.activations import IdentityActivation
 from fabricpc.core.energy import GaussianEnergy
 from fabricpc.core.inference import InferenceSGD
@@ -67,7 +69,6 @@ def _make_state(key, batch_size, shape=OUTPUT_SHAPE):
         z_mu=zeros,
         error=zeros,
         energy=jnp.zeros(batch_size),
-        pre_activation=zeros,
         latent_grad=zeros,
     )
 
@@ -166,7 +167,7 @@ class TestSlotsAndParams:
         assert set(slots) == {"in"}
         assert not slots["in"].is_multi_input
         assert not slots["in"].is_variance_scalable
-        assert LearnedPositionEmbeddingNode.get_weight_fan_in(PATCH_SHAPE, {}) == 1
+        assert LearnedPositionEmbeddingNode.get_variance_factor(PATCH_SHAPE, {}) == 1
 
     def test_parameter_shape(self):
         params = _make_params()
@@ -252,7 +253,8 @@ class TestForwardAndGradients:
         x = jnp.full((batch_size, NUM_PATCHES, EMBED_DIM), 2.0)
         state = _make_state(jax.random.PRNGKey(1), batch_size)
 
-        _, new_state = LearnedPositionEmbeddingNode.forward(
+        _, new_state = forward_energy(
+            LearnedPositionEmbeddingNode,
             params,
             {node_info.in_edges[0]: x},
             state,
@@ -272,8 +274,12 @@ class TestForwardAndGradients:
             1, NUM_PATCHES, EMBED_DIM
         )
         state = _make_state(jax.random.PRNGKey(1), 1)
-        _, new_state = LearnedPositionEmbeddingNode.forward(
-            params, {node_info.in_edges[0]: x}, state, node_info
+        _, new_state = forward_energy(
+            LearnedPositionEmbeddingNode,
+            params,
+            {node_info.in_edges[0]: x},
+            state,
+            node_info,
         )
         cls = params.weights["cls_token"]
         pos = params.weights["position_embeddings"]
@@ -292,8 +298,8 @@ class TestForwardAndGradients:
 
         @jax.jit
         def run(p, inputs, node_state):
-            _, result = LearnedPositionEmbeddingNode.forward(
-                p, inputs, node_state, node_info
+            _, result = forward_energy(
+                LearnedPositionEmbeddingNode, p, inputs, node_state, node_info
             )
             return result
 
@@ -307,14 +313,22 @@ class TestForwardAndGradients:
         state = _make_state(jax.random.PRNGKey(3), 2)
 
         def parameter_loss(p):
-            _, result = LearnedPositionEmbeddingNode.forward(
-                p, {node_info.in_edges[0]: x}, state, node_info
+            _, result = forward_energy(
+                LearnedPositionEmbeddingNode,
+                p,
+                {node_info.in_edges[0]: x},
+                state,
+                node_info,
             )
             return jnp.sum(result.energy)
 
         def input_loss(value):
-            _, result = LearnedPositionEmbeddingNode.forward(
-                params, {node_info.in_edges[0]: value}, state, node_info
+            _, result = forward_energy(
+                LearnedPositionEmbeddingNode,
+                params,
+                {node_info.in_edges[0]: value},
+                state,
+                node_info,
             )
             return jnp.sum(result.energy)
 
@@ -343,8 +357,12 @@ class TestForwardAndGradients:
         )
 
         def loss(p):
-            _, result = LearnedPositionEmbeddingNode.forward(
-                p, {node_info.in_edges[0]: x}, state, node_info
+            _, result = forward_energy(
+                LearnedPositionEmbeddingNode,
+                p,
+                {node_info.in_edges[0]: x},
+                state,
+                node_info,
             )
             return jnp.sum(result.energy)
 
@@ -372,8 +390,12 @@ class TestForwardAndGradients:
         state = _make_state(jax.random.PRNGKey(6), 2)._replace(z_latent=z_latent)
 
         def input_loss(value):
-            _, result = LearnedPositionEmbeddingNode.forward(
-                params, {node_info.in_edges[0]: value}, state, node_info
+            _, result = forward_energy(
+                LearnedPositionEmbeddingNode,
+                params,
+                {node_info.in_edges[0]: value},
+                state,
+                node_info,
             )
             return jnp.sum(result.energy)
 
@@ -429,8 +451,12 @@ class TestForwardAndGradients:
         )
 
         def loss(p):
-            _, result = LearnedPositionEmbeddingNode.forward(
-                p, {node_info.in_edges[0]: x}, state, node_info
+            _, result = forward_energy(
+                LearnedPositionEmbeddingNode,
+                p,
+                {node_info.in_edges[0]: x},
+                state,
+                node_info,
             )
             return jnp.sum(result.energy)
 
@@ -456,8 +482,12 @@ class TestForwardAndGradients:
         x = jnp.full((2, NUM_PATCHES, EMBED_DIM), 7.0)
         state = _make_state(jax.random.PRNGKey(11), 2, shape)
 
-        _, new_state = LearnedPositionEmbeddingNode.forward(
-            params, {node_info.in_edges[0]: x}, state, node_info
+        _, new_state = forward_energy(
+            LearnedPositionEmbeddingNode,
+            params,
+            {node_info.in_edges[0]: x},
+            state,
+            node_info,
         )
 
         assert new_state.z_mu.shape == (2, sequence_length, EMBED_DIM)
@@ -488,8 +518,12 @@ class TestForwardAndGradients:
         )
 
         def loss(p):
-            _, result = LearnedPositionEmbeddingNode.forward(
-                p, {node_info.in_edges[0]: x}, state, node_info
+            _, result = forward_energy(
+                LearnedPositionEmbeddingNode,
+                p,
+                {node_info.in_edges[0]: x},
+                state,
+                node_info,
             )
             return jnp.sum(result.energy)
 
@@ -497,18 +531,25 @@ class TestForwardAndGradients:
         assert jnp.allclose(cls_grad[0], 0.0)
         assert jnp.allclose(cls_grad[1], -batch_size * jnp.ones((EMBED_DIM,)))
 
-    def test_pre_activation_is_the_activation_input(self):
-        """NodeBase contract: with no activation, pre_activation == z_mu."""
+    def test_predict_aux_is_the_activation_input(self):
+        """Prediction aux exposes the activation input without state buffers."""
         params = _make_params()
         node_info = _make_node_info()
         x = jnp.full((2, NUM_PATCHES, EMBED_DIM), 0.5)
         state = _make_state(jax.random.PRNGKey(13), 2)
 
-        _, new_state = LearnedPositionEmbeddingNode.forward(
-            params, {node_info.in_edges[0]: x}, state, node_info
+        _, new_state = forward_energy(
+            LearnedPositionEmbeddingNode,
+            params,
+            {node_info.in_edges[0]: x},
+            state,
+            node_info,
         )
 
-        assert jnp.allclose(new_state.pre_activation, new_state.z_mu)
+        _, aux = LearnedPositionEmbeddingNode.predict(
+            params, {node_info.in_edges[0]: x}, state, node_info
+        )
+        assert jnp.allclose(aux, new_state.z_mu)
 
     def test_forward_rejects_input_inconsistent_with_declared_length(self):
         """A single-token input must raise instead of broadcasting to (T, D)."""
@@ -518,8 +559,12 @@ class TestForwardAndGradients:
         state = _make_state(jax.random.PRNGKey(14), 2)
 
         with pytest.raises(ValueError, match="declares sequence length"):
-            LearnedPositionEmbeddingNode.forward(
-                params, {node_info.in_edges[0]: x}, state, node_info
+            forward_energy(
+                LearnedPositionEmbeddingNode,
+                params,
+                {node_info.in_edges[0]: x},
+                state,
+                node_info,
             )
 
     def test_position_table_and_cls_token_use_independent_keys(self):
@@ -541,8 +586,12 @@ class TestForwardAndGradients:
         node_info = _make_node_info(shape=PATCH_SHAPE, num_prefix_tokens=0)
         x = jnp.full((2, NUM_PATCHES, EMBED_DIM), 2.0)
         state = _make_state(jax.random.PRNGKey(7), 2, PATCH_SHAPE)
-        _, new_state = LearnedPositionEmbeddingNode.forward(
-            params, {node_info.in_edges[0]: x}, state, node_info
+        _, new_state = forward_energy(
+            LearnedPositionEmbeddingNode,
+            params,
+            {node_info.in_edges[0]: x},
+            state,
+            node_info,
         )
         assert new_state.z_mu.shape == x.shape
         assert jnp.allclose(new_state.z_mu, 3.0)
@@ -591,12 +640,8 @@ class TestInterpolation:
         Constant-table tests pass for any reshape order; here rows must
         stay constant and columns must increase monotonically.
         """
-        ramp = jnp.tile(
-            jnp.arange(3, dtype=jnp.float32)[None, :, None], (2, 1, 1)
-        )
-        positions = jnp.concatenate(
-            [jnp.zeros((1, 1)), ramp.reshape(6, 1)], axis=0
-        )
+        ramp = jnp.tile(jnp.arange(3, dtype=jnp.float32)[None, :, None], (2, 1, 1))
+        positions = jnp.concatenate([jnp.zeros((1, 1)), ramp.reshape(6, 1)], axis=0)
         resized = interpolate_position_embeddings(
             positions,
             (2, 3),

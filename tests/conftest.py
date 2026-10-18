@@ -40,6 +40,12 @@ def total_energy(state, structure):
     )
 
 
+def forward_energy(node_class, params, inputs, state, node_info):
+    """Score a node prediction using the base-owned forward template."""
+    result = node_class.forward(params, inputs, state, node_info)
+    return jnp.sum(result.energy), result
+
+
 def with_inference(structure, inference=None, **kwargs):
     """Return structure with modified inference config for testing.
 

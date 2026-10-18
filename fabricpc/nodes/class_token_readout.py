@@ -137,7 +137,9 @@ class ClassTokenReadoutNode(NodeBase):
         }
 
     @staticmethod
-    def get_weight_fan_in(source_shape: Tuple[int, ...], config: Dict[str, Any]) -> int:
+    def get_variance_factor(
+        source_shape: Tuple[int, ...], config: Dict[str, Any], weight_init=None
+    ) -> float:
         """Return 1 because token selection and LayerNorm have no mixing weight."""
         return 1
 
@@ -187,12 +189,12 @@ class ClassTokenReadoutNode(NodeBase):
         return NodeParams(weights=weights, biases=biases)
 
     @staticmethod
-    def forward(
+    def predict(
         params: NodeParams,
         inputs: Dict[str, jnp.ndarray],
         state: NodeState,
         node_info: NodeInfo,
-    ) -> Tuple[jax.Array, NodeState]:
+    ) -> Tuple[jax.Array, Any]:
         """Select CLS and LayerNorm: ``z_mu = LN(z_L[:, cls_index, :])``.
 
         Steps:
@@ -217,11 +219,4 @@ class ClassTokenReadoutNode(NodeBase):
         act_obj = node_info.activation
         z_mu = type(act_obj).forward(z_ln, act_obj.config)
 
-        error = state.z_latent - z_mu
-        state = state._replace(
-            pre_activation=z_ln,
-            z_mu=z_mu,
-            error=error,
-        )
-        state = node_info.node_class.energy_functional(state, node_info)
-        return jnp.sum(state.energy), state
+        return z_mu, z_ln

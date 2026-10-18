@@ -222,7 +222,9 @@ class LearnedPositionEmbeddingNode(NodeBase):
         }
 
     @staticmethod
-    def get_weight_fan_in(source_shape: Tuple[int, ...], config: Dict[str, Any]) -> int:
+    def get_variance_factor(
+        source_shape: Tuple[int, ...], config: Dict[str, Any], weight_init=None
+    ) -> float:
         """Return one: patch tokens are copied, not projected by a weight matrix."""
         return 1
 
@@ -322,20 +324,15 @@ class LearnedPositionEmbeddingNode(NodeBase):
         )
 
     @staticmethod
-    def forward(
+    def predict(
         params: NodeParams,
         inputs: Dict[str, jnp.ndarray],
         state: NodeState,
         node_info: NodeInfo,
-    ) -> Tuple[jax.Array, NodeState]:
+    ) -> Tuple[jax.Array, Any]:
         """ViT Eq. 1: μ_0 = concat(c, z_patch) + P_pos.
 
-        ``pre_activation`` is set to ``z_mu``, per the ``NodeBase.forward``
-        contract for nodes that apply no activation. It must stay the *input to
-        the activation function* — that is the sole functional consumer
-        (``LinearExplicitGrad`` evaluates ``activation.derivative`` at it). The
-        pre-position value ``concat(c, z_patch)`` would be the wrong point to
-        evaluate f' at, so it is deliberately not recorded here.
+        Return the activation input as aux; NodeBase owns errors and energy.
         """
         z_patch = inputs[next(iter(inputs))]
         num_prefix_tokens = node_info.node_config["num_prefix_tokens"]
@@ -367,7 +364,4 @@ class LearnedPositionEmbeddingNode(NodeBase):
         z_mu_pre = tokens + position_embeddings[jnp.newaxis, :, :]
         activation = node_info.activation
         z_mu = type(activation).forward(z_mu_pre, activation.config)
-        error = state.z_latent - z_mu
-        state = state._replace(pre_activation=z_mu_pre, z_mu=z_mu, error=error)
-        state = node_info.node_class.energy_functional(state, node_info)
-        return jnp.sum(state.energy), state
+        return z_mu, z_mu_pre

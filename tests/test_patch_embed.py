@@ -19,6 +19,8 @@ import jax.numpy as jnp
 import pytest
 from hypothesis import given, settings, strategies as st
 
+from conftest import forward_energy
+
 from fabricpc.nodes import IdentityNode, Linear, PatchEmbeddingNode
 from fabricpc.core.types import NodeParams, NodeState, NodeInfo
 from fabricpc.core.activations import IdentityActivation, ReLUActivation
@@ -73,7 +75,6 @@ def _make_state(key, batch_size, node_shape):
         z_mu=zeros,
         error=zeros,
         energy=jnp.zeros(batch_size),
-        pre_activation=zeros,
         latent_grad=zeros,
     )
 
@@ -183,7 +184,7 @@ class TestPatchEmbeddingSlots:
             "patch_size": PATCH_SIZE,
             "in_channels": IN_CHANNELS,
         }
-        fan_in = PatchEmbeddingNode.get_weight_fan_in(
+        fan_in = PatchEmbeddingNode.get_variance_factor(
             source_shape=(IMAGE_H, IMAGE_W, IN_CHANNELS), config=config
         )
         assert fan_in == IN_CHANNELS * PATCH_SIZE * PATCH_SIZE  # 3 * 16 * 16 = 768
@@ -191,7 +192,7 @@ class TestPatchEmbeddingSlots:
     def test_fan_in_different_config(self):
         """fan_in adapts to different patch sizes and channels."""
         config = {"patch_size": 8, "in_channels": 1}
-        fan_in = PatchEmbeddingNode.get_weight_fan_in(
+        fan_in = PatchEmbeddingNode.get_variance_factor(
             source_shape=(32, 32, 1), config=config
         )
         assert fan_in == 1 * 8 * 8  # 64
@@ -439,7 +440,9 @@ class TestPatchEmbeddingForward:
         state = _make_state(k2, B, (NUM_PATCHES, EMBED_DIM))
         inputs = {"img->patch_embed:in": x}
 
-        _, new_state = PatchEmbeddingNode.forward(params, inputs, state, node_info)
+        _, new_state = forward_energy(
+            PatchEmbeddingNode, params, inputs, state, node_info
+        )
 
         assert new_state.z_mu.shape == (B, NUM_PATCHES, EMBED_DIM)
         assert new_state.error.shape == (B, NUM_PATCHES, EMBED_DIM)
@@ -483,7 +486,9 @@ class TestPatchEmbeddingForward:
         state = _make_state(k3, B, node_shape)
         inputs = {"src->dst:in": x}
 
-        _, new_state = PatchEmbeddingNode.forward(params, inputs, state, node_info)
+        _, new_state = forward_energy(
+            PatchEmbeddingNode, params, inputs, state, node_info
+        )
 
         assert new_state.z_mu.shape == (B, N, D)
 
@@ -496,7 +501,9 @@ class TestPatchEmbeddingForward:
         state = _make_state(k2, B, (NUM_PATCHES, EMBED_DIM))
         inputs = {"img->patch_embed:in": x}
 
-        _, new_state = PatchEmbeddingNode.forward(params, inputs, state, node_info)
+        _, new_state = forward_energy(
+            PatchEmbeddingNode, params, inputs, state, node_info
+        )
 
         assert jnp.all(new_state.energy >= 0)
 
@@ -540,7 +547,9 @@ class TestPatchEmbeddingForward:
         state = _make_state(k2, B, node_shape)
         inputs = {"src->dst:in": x}
 
-        _, new_state = PatchEmbeddingNode.forward(params, inputs, state, node_info)
+        _, new_state = forward_energy(
+            PatchEmbeddingNode, params, inputs, state, node_info
+        )
 
         # With zero input, conv output is zero, so z_mu = 0 + bias
         expected_bias = params.biases["proj_bias"]
@@ -585,7 +594,9 @@ class TestPatchEmbeddingForward:
         state = _make_state(k3, B, node_shape)
         inputs = {"src->dst:in": x}
 
-        _, new_state = PatchEmbeddingNode.forward(params, inputs, state, node_info)
+        _, new_state = forward_energy(
+            PatchEmbeddingNode, params, inputs, state, node_info
+        )
 
         assert new_state.z_mu.shape == (B, N, D)
         assert "proj_bias" not in params.biases
@@ -645,7 +656,9 @@ class TestPatchEmbeddingForward:
         state = _make_state(key, B, node_shape)
         inputs = {"src->dst:in": img}
 
-        _, new_state = PatchEmbeddingNode.forward(params, inputs, state, node_info)
+        _, new_state = forward_energy(
+            PatchEmbeddingNode, params, inputs, state, node_info
+        )
 
         # Each patch sums 4 pixels (kernel=ones), so:
         # patch 0 (top-left):     4 × 1.0 = 4.0
@@ -654,9 +667,9 @@ class TestPatchEmbeddingForward:
         # patch 3 (bottom-right): 4 × 4.0 = 16.0
         z_mu = new_state.z_mu[0, :, 0]  # (N,)
         expected = jnp.array([4.0, 8.0, 12.0, 16.0])
-        assert jnp.allclose(z_mu, expected, atol=1e-5), (
-            f"Raster order mismatch: got {z_mu}, expected {expected}"
-        )
+        assert jnp.allclose(
+            z_mu, expected, atol=1e-5
+        ), f"Raster order mismatch: got {z_mu}, expected {expected}"
 
 
 class TestPatchEmbeddingAutodiff:
@@ -701,7 +714,9 @@ class TestPatchEmbeddingAutodiff:
         inputs = {"src->dst:in": x}
 
         def forward_jit(params, inputs, state):
-            _, new_state = PatchEmbeddingNode.forward(params, inputs, state, node_info)
+            _, new_state = forward_energy(
+                PatchEmbeddingNode, params, inputs, state, node_info
+            )
             return new_state
 
         forward_jit = jax.jit(forward_jit)
@@ -748,7 +763,7 @@ class TestPatchEmbeddingAutodiff:
         inputs = {"src->dst:in": x}
 
         def loss_fn(p):
-            energy, _s = PatchEmbeddingNode.forward(p, inputs, state, node_info)
+            energy, _s = forward_energy(PatchEmbeddingNode, p, inputs, state, node_info)
             return energy
 
         grads = jax.grad(loss_fn)(params)
@@ -795,7 +810,9 @@ class TestPatchEmbeddingAutodiff:
 
         def loss_fn(img):
             inp = {"src->dst:in": img}
-            energy, _s = PatchEmbeddingNode.forward(params, inp, state, node_info)
+            energy, _s = forward_energy(
+                PatchEmbeddingNode, params, inp, state, node_info
+            )
             return energy
 
         grad_x = jax.grad(loss_fn)(x)
@@ -855,7 +872,9 @@ class TestPatchEmbeddingVariants:
         state = _make_state(k3, B, node_shape)
         inputs = {"src->dst:in": x}
 
-        _, new_state = PatchEmbeddingNode.forward(params, inputs, state, node_info)
+        _, new_state = forward_energy(
+            PatchEmbeddingNode, params, inputs, state, node_info
+        )
 
         assert new_state.z_mu.shape == (B, N, embed_dim)
 
@@ -956,8 +975,8 @@ def test_matches_explicit_patch_projection_equation():
         KaimingInitializer(),
     )
     state = _make_state(key_state, batch_size, (num_patches, embed_dim))
-    _, result = PatchEmbeddingNode.forward(
-        params, {"image->patch:in": x}, state, node_info
+    _, result = forward_energy(
+        PatchEmbeddingNode, params, {"image->patch:in": x}, state, node_info
     )
     actual = result.z_mu
 
@@ -1007,8 +1026,8 @@ def _forward_with_kernel(kernel, x, patch_size, embed_dim, in_channels, num_patc
     )
     state = _make_state(jax.random.PRNGKey(0), x.shape[0], (num_patches, embed_dim))
     params = NodeParams(weights={"proj_kernel": kernel}, biases={})
-    _, new_state = PatchEmbeddingNode.forward(
-        params, {"src->dst:in": x}, state, node_info
+    _, new_state = forward_energy(
+        PatchEmbeddingNode, params, {"src->dst:in": x}, state, node_info
     )
     return new_state.z_mu
 
@@ -1053,16 +1072,18 @@ def test_non_square_image_raster_order_is_width_major():
     # Pixel value = raster index of the patch it belongs to.
     img = jnp.array(
         [[[float((r // P) * grid_w + (c // P))] for c in range(W)] for r in range(H)]
-    )[None]  # (1, 6, 4, 1)
+    )[
+        None
+    ]  # (1, 6, 4, 1)
 
     # Kernel of ones averages -> sum = P*P * patch_index.
     kernel = jnp.ones((P, P, C, D))
     z_mu = _forward_with_kernel(kernel, img, P, D, C, N)
 
     expected = jnp.arange(N, dtype=jnp.float32) * (P * P)
-    assert jnp.allclose(z_mu[0, :, 0], expected), (
-        f"Non-square raster order mismatch: got {z_mu[0, :, 0]}, expected {expected}"
-    )
+    assert jnp.allclose(
+        z_mu[0, :, 0], expected
+    ), f"Non-square raster order mismatch: got {z_mu[0, :, 0]}, expected {expected}"
 
 
 def test_non_square_patch_size_is_rejected():
@@ -1294,4 +1315,4 @@ def test_weight_init_none_falls_back_to_default():
         config=node._extra_config,
     )
 
-    assert params.weights["proj_kernel"].shape == (4,4,1,8)
+    assert params.weights["proj_kernel"].shape == (4, 4, 1, 8)

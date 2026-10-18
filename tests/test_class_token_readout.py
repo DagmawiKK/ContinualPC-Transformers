@@ -1,4 +1,4 @@
-"""Unit tests for ClassTokenReadoutNode 
+"""Unit tests for ClassTokenReadoutNode
 
     y = LN(z_L^0)
 
@@ -21,6 +21,8 @@ import jax
 import jax.numpy as jnp
 import pytest
 
+from conftest import forward_energy
+
 from fabricpc.core.activations import IdentityActivation
 from fabricpc.core.energy import GaussianEnergy
 from fabricpc.core.inference import InferenceSGD
@@ -37,7 +39,6 @@ from fabricpc.graph_initialization.state_initializer import initialize_graph_sta
 from fabricpc.nodes import IdentityNode, Linear
 from fabricpc.nodes.class_token_readout import ClassTokenReadoutNode
 from fabricpc.utils.helpers import layernorm
-
 
 EMBED_DIM = 768
 SEQ_LEN = 197  # 1 CLS + 196 patches (ViT-Base/16 @ 224)
@@ -84,7 +85,6 @@ def _make_state(key, batch_size, node_shape=(EMBED_DIM,)):
         z_mu=zeros,
         error=zeros,
         energy=jnp.zeros(batch_size),
-        pre_activation=zeros,
         latent_grad=zeros,
     )
 
@@ -131,8 +131,15 @@ def _forward(
         },
     )
     inputs = {node_info.in_edges[0]: x}
-    return ClassTokenReadoutNode.forward(params, inputs, state, node_info)
+    return forward_energy(ClassTokenReadoutNode, params, inputs, state, node_info)
 
+
+def _prediction_aux(params, x, state, *, cls_index=0, ln_eps=1e-6):
+    info = _make_node_info(
+        node_shape=(x.shape[-1],),
+        config={"embed_dim": x.shape[-1], "cls_index": cls_index, "ln_eps": ln_eps},
+    )
+    return ClassTokenReadoutNode.predict(params, {info.in_edges[0]: x}, state, info)[1]
 
 
 class TestClassTokenReadoutConstruction:
@@ -196,7 +203,6 @@ class TestClassTokenReadoutConstruction:
                 )
 
 
-
 class TestClassTokenReadoutSlots:
     def test_single_input_slot(self):
         slots = ClassTokenReadoutNode.get_slots()
@@ -206,12 +212,11 @@ class TestClassTokenReadoutSlots:
         assert slots["in"].is_skip_connection is False
 
     def test_fan_in(self):
-        fan_in = ClassTokenReadoutNode.get_weight_fan_in(
+        fan_in = ClassTokenReadoutNode.get_variance_factor(
             source_shape=(SEQ_LEN, EMBED_DIM),
             config={"embed_dim": EMBED_DIM},
         )
         assert fan_in == 1
-
 
 
 class TestClassTokenReadoutParams:
@@ -260,7 +265,6 @@ class TestClassTokenReadoutParams:
             _make_params(seq_len=8, cls_index=8, node_shape=(4,))
 
 
-
 class TestClassTokenReadoutForward:
     def test_output_shape(self):
         B = 2
@@ -274,7 +278,7 @@ class TestClassTokenReadoutForward:
         assert new_state.z_mu.shape == (B, EMBED_DIM)
         assert new_state.error.shape == (B, EMBED_DIM)
         assert new_state.energy.shape == (B,)
-        assert new_state.pre_activation.shape == (B, EMBED_DIM)
+        assert _prediction_aux(params, x, state).shape == (B, EMBED_DIM)
 
     def test_cls_token_selection(self):
         """Output matches LN of position 0, not of any other position."""
@@ -300,7 +304,7 @@ class TestClassTokenReadoutForward:
         )
         assert jnp.allclose(new_state.z_mu, expected, atol=1e-5)
         assert not jnp.allclose(new_state.z_mu, other, atol=1e-4)
-        assert jnp.allclose(new_state.pre_activation, expected, atol=1e-6)
+        assert jnp.allclose(_prediction_aux(params, x, state), expected, atol=1e-6)
 
     def test_layernorm_applied(self):
         B, S, D = 3, 10, 32
@@ -319,8 +323,8 @@ class TestClassTokenReadoutForward:
         )
         assert jnp.allclose(new_state.z_mu, expected, atol=1e-5)
 
-    def test_pre_activation_is_value_given_to_activation(self):
-        """pre_activation must contain the LayerNorm output passed to activation."""
+    def test_predict_aux_is_value_given_to_activation(self):
+        """predict aux contains the LayerNorm output passed to activation."""
         batch_size, seq_len, embed_dim = 1, 2, 4
         x = jnp.array(
             [
@@ -332,9 +336,7 @@ class TestClassTokenReadoutForward:
             dtype=jnp.float32,
         )
         params = _make_params(node_shape=(embed_dim,), seq_len=seq_len)
-        state = _make_state(
-            jax.random.PRNGKey(0), batch_size, (embed_dim,)
-        )
+        state = _make_state(jax.random.PRNGKey(0), batch_size, (embed_dim,))
 
         _, new_state = _forward(
             params,
@@ -351,12 +353,12 @@ class TestClassTokenReadoutForward:
         )
 
         assert jnp.allclose(
-            new_state.pre_activation,
+            _prediction_aux(params, x, state),
             expected_pre_activation,
             atol=1e-6,
         )
         assert jnp.allclose(
-            new_state.pre_activation,
+            _prediction_aux(params, x, state),
             new_state.z_mu,
             atol=1e-6,
         )
@@ -392,7 +394,9 @@ class TestClassTokenReadoutForward:
             eps=1e-6,
         )
         assert jnp.allclose(new_state.z_mu, expected, atol=1e-5)
-        assert jnp.allclose(new_state.pre_activation, expected, atol=1e-6)
+        assert jnp.allclose(
+            _prediction_aux(params, x, state, cls_index=cls_index), expected, atol=1e-6
+        )
 
     def test_ln_eps_affects_output(self):
         """Near-zero variance makes the eps term dominate the LN denominator."""
@@ -407,7 +411,6 @@ class TestClassTokenReadoutForward:
         assert not jnp.allclose(state_small.z_mu, state_large.z_mu, atol=1e-8)
 
 
-
 class TestClassTokenReadoutAutodiff:
     def test_jit_forward(self):
         B, S, D = 2, 8, 16
@@ -420,7 +423,7 @@ class TestClassTokenReadoutAutodiff:
         inputs = {node_info.in_edges[0]: x}
 
         def forward_jit(p, inp, st):
-            _, new_state = ClassTokenReadoutNode.forward(p, inp, st, node_info)
+            _, new_state = forward_energy(ClassTokenReadoutNode, p, inp, st, node_info)
             return new_state
 
         new_state = jax.jit(forward_jit)(params, inputs, state)
@@ -437,7 +440,9 @@ class TestClassTokenReadoutAutodiff:
         inputs = {node_info.in_edges[0]: x}
 
         def loss_fn(p):
-            energy, _ = ClassTokenReadoutNode.forward(p, inputs, state, node_info)
+            energy, _ = forward_energy(
+                ClassTokenReadoutNode, p, inputs, state, node_info
+            )
             return energy
 
         grads = jax.grad(loss_fn)(params)
@@ -458,8 +463,12 @@ class TestClassTokenReadoutAutodiff:
         node_info = _make_node_info(node_shape=(D,))
 
         def loss_fn(seq):
-            energy, _ = ClassTokenReadoutNode.forward(
-                params, {node_info.in_edges[0]: seq}, state, node_info
+            energy, _ = forward_energy(
+                ClassTokenReadoutNode,
+                params,
+                {node_info.in_edges[0]: seq},
+                state,
+                node_info,
             )
             return energy
 

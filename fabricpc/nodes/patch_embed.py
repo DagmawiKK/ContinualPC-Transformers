@@ -203,7 +203,9 @@ class PatchEmbeddingNode(NodeBase):
         return {"in": SlotSpec(name="in", is_multi_input=False)}
 
     @staticmethod
-    def get_weight_fan_in(source_shape: Tuple[int, ...], config: Dict[str, Any]) -> int:
+    def get_variance_factor(
+        source_shape: Tuple[int, ...], config: Dict[str, Any], weight_init=None
+    ) -> float:
         """fan_in = C_in × P × P (receptive-field size of each output unit)."""
         patch_size = config["patch_size"]
         return source_shape[-1] * patch_size * patch_size
@@ -291,12 +293,12 @@ class PatchEmbeddingNode(NodeBase):
         return NodeParams(weights=weights, biases=biases)
 
     @staticmethod
-    def forward(
+    def predict(
         params: NodeParams,
         inputs: Dict[str, jnp.ndarray],
         state: NodeState,
         node_info: NodeInfo,
-    ) -> Tuple[jax.Array, NodeState]:
+    ) -> Tuple[jax.Array, Any]:
         """Patch-project and flatten to sequence.
 
         Steps:
@@ -304,7 +306,6 @@ class PatchEmbeddingNode(NodeBase):
         2. Reshape spatial grid to flat sequence  →  (B, N, D)
         3. Optional bias addition
         4. Activation (default identity — linear projection)
-        5. Compute prediction error and energy
         """
         config = node_info.node_config
         patch_size = config["patch_size"]
@@ -343,8 +344,4 @@ class PatchEmbeddingNode(NodeBase):
         act_obj = node_info.activation
         z_mu = type(act_obj).forward(z, act_obj.config)
 
-        # 5. Error and energy (NodeBase steps 3–6)
-        error = state.z_latent - z_mu
-        state = state._replace(pre_activation=z, z_mu=z_mu, error=error)
-        state = node_info.node_class.energy_functional(state, node_info)
-        return jnp.sum(state.energy), state
+        return z_mu, z
