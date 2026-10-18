@@ -202,7 +202,6 @@ class ClassTokenReadoutNode(NodeBase):
         2. Select the CLS token ``(B, D)``.
         3. Apply LayerNorm with configurable ``ln_eps``.
         4. Activation (identity by default).
-        5. Compute prediction error and energy.
         """
         cfg = node_info.node_config
         x = inputs[next(iter(inputs))]

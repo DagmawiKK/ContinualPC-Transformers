@@ -80,3 +80,35 @@ Add tiny, fixed-data ViT checks for error-based inference and the unified demo
 interface. Stub trainer calls in demo artifact tests; do not launch training.
 Report commands and outcomes actually executed, rather than inherited benchmark
 claims. Commit the migration in small groups of related modules and tests.
+
+### Verified on the migration branch
+
+The following CPU checks passed: **314 tests**, with two transformer
+weight-update tests deliberately deselected. Demo artifact tests stub `train`;
+the ePC checks relax states and calculate gradients without optimizer updates.
+
+```sh
+.venv/bin/python -m pytest \
+  tests/test_patch_embed.py tests/test_learned_position_embedding.py \
+  tests/test_class_token_readout.py tests/test_ln_mlp1.py \
+  tests/test_mha_residual.py tests/test_mlp2_residual.py \
+  tests/test_vit_graph.py tests/test_vit_epc.py \
+  tests/test_vit_classification_demo.py tests/test_node_contract.py \
+  tests/test_inference_epc.py tests/test_transformer_v2_mupc.py \
+  tests/test_transformer_nodes.py -k 'not learning' -q
+```
+
+The combined run emitted one expected `setup_jax` warning because the tests
+import the demo after initializing JAX. The final demo-only rerun passed all
+14 tests after the solver/seed report-grouping check was added. Black 26.1.0
+and Ruff 0.15.19 checks pass on the migrated modules and tests.
+
+The shared `fabricpc/core/`, `fabricpc/training/`, graph initializers,
+`nodes/base.py`, and `nodes/identity.py` match upstream `8406e6a` exactly.
+No training, dataset downloads, or remote pushes were performed.
+
+Original `eyasu/vit` and `codex/vit-before-fabricpc-060` remain at `0a19dce`.
+Stash `06c2dc50da25ef43809b040c9ca38950e6108ac8` retains the old logger,
+logger tests, local configuration, and diagnostic results. It has not been
+applied: those diagnostic extensions require their own migration to the new
+node/trainer interfaces. The older `feat/vit` stash is also retained.

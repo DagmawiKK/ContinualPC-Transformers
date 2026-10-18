@@ -620,8 +620,6 @@ class TestPatchEmbeddingForward:
             "in_channels": C,
             "use_bias": False,
         }
-        input_shapes = {"src->dst:in": (H, W, C)}
-
         # Use identity-like kernel: sum all pixels in each patch
         # kernel shape = (P, P, C, D) = (2, 2, 1, 1)
         kernel = jnp.ones((P, P, C, D))
