@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Tuple
 import matplotlib
 
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+import matplotlib.pyplot as plt  # noqa: E402 -- select headless backend first
 import numpy as np
 
 
@@ -54,6 +54,8 @@ def load_histories(plot_dir: Path) -> List[Tuple[str, Dict[str, Any]]]:
 
 
 _CONFIG_ORDER = (
+    "solver",
+    "evaluation",
     "depth",
     "embed_dim",
     "num_heads",
@@ -100,7 +102,7 @@ _CONFIG_HEADER = {
     "synthetic": "synth",
 }
 
-_SKIP_CONFIG = {"mode", "dataset"}
+_SKIP_CONFIG = {"mode", "dataset", "seed"}
 
 
 def _mean_std(values: List[float]) -> Tuple[float, float]:
@@ -362,9 +364,7 @@ def plot_learning_curves(
     print(f"Wrote {out_path}")
 
 
-def _bar_label(
-    key: Tuple[str, ...], vary_keys: List[str], split_n_params: bool
-) -> str:
+def _bar_label(key: Tuple[str, ...], vary_keys: List[str], split_n_params: bool) -> str:
     mode, dataset, *rest = key
     bits = [f"{mode}/{dataset}"]
     for name, value in zip(vary_keys, rest):
@@ -427,7 +427,9 @@ def main(argv=None) -> int:
     plot_dir = runs_dir / "plots"
     runs = load_metrics(metrics_dir)
     if not runs:
-        print(f"No metrics found in {metrics_dir}. Train with examples/vit_classification_demo.py first.")
+        print(
+            f"No metrics found in {metrics_dir}. Train with examples/vit_classification_demo.py first."
+        )
         return 1
 
     table, grouped, vary_keys, split_n_params = comparison_text(runs)
@@ -443,11 +445,7 @@ def main(argv=None) -> int:
         split_n_params,
     )
 
-    pc_histories = [
-        (tag, hist)
-        for tag, hist in histories
-        if hist.get("train_energy")
-    ]
+    pc_histories = [(tag, hist) for tag, hist in histories if hist.get("train_energy")]
     if pc_histories:
         plot_learning_curves(pc_histories, plot_dir / "pc_energy_convergence.png")
     return 0

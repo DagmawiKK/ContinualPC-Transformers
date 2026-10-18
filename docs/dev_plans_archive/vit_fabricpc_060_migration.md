@@ -47,6 +47,8 @@ are part of this migration.
    imports with the unified `train`/`evaluate` interface and packaged JAX setup.
    Keep image loaders, normalization, augmentation, output artifacts, and
    checkpoint metadata. Add an explicit ePC solver option; sPC remains default.
+   `diagnostics/analyze_vit_results.py` groups by solver/evaluation settings
+   but not by the newly checkpointed random seed, retaining seed aggregation.
 6. Audit imports of extracted nodes and retired trainer/state APIs. Do not add
    compatibility trainers or restore the removed `pre_activation` state field.
 
@@ -56,6 +58,13 @@ Use feedforward classification evaluation by default. The upstream free CE
 readout must not introduce unconstrained pseudo-target optimization into our
 reported classification predictions. Keep errors label-clamped for inference
 checks. Record the chosen solver and inference settings in checkpoints.
+
+Preserving node equations does not promise identical training trajectories:
+the unified trainer supplies mean-per-prediction gradients for both algorithms,
+and backprop now uses the graph's own weighted CE energy rather than a separate
+loss equation. Feedforward evaluation also replaces the old positive-step
+free-target evaluation. Historical run metrics are not direct regression
+baselines for those changed experiment definitions.
 
 The upstream ePC review found limitations in tiny-error weight gradients,
 free-CE evaluation, history sampling, and regime diagnostics. This migration

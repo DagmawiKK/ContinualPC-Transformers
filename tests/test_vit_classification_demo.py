@@ -1,4 +1,4 @@
-"""PC-ViT classification demo: loaders, eval, and a CPU smoke of the full pipeline."""
+"""ViT loaders, feedforward evaluation, and artifacts with training stubbed."""
 
 import importlib.util
 import json
@@ -13,9 +13,9 @@ import numpy as np
 import pytest
 
 from fabricpc.core.inference import InferenceSGDNormClip
-from fabricpc.graph_initialization import initialize_params
+from fabricpc.graph_initialization import initialize_graph_state, initialize_params
 from fabricpc.nodes.vit import create_vit_classifier
-from fabricpc.training.train_backprop import compute_forward_pass
+from fabricpc.training import EpochContext, IterContext, TrainResult, build_clamps
 
 _REPO = Path(__file__).resolve().parents[1]
 _DEMO_PATH = _REPO / "examples" / "vit_classification_demo.py"
@@ -31,6 +31,50 @@ def _load_demo():
 @pytest.fixture(scope="module")
 def demo():
     return _load_demo()
+
+
+@pytest.fixture
+def stub_training(demo, monkeypatch):
+    """Exercise real callbacks/output code without running optimizer updates."""
+    calls = []
+
+    def fake_train(params, structure, loader, optimizer, config, rng_key, **kwargs):
+        calls.append((structure, kwargs["algorithm"]))
+        assert config == {"num_epochs": 1}
+        batch = demo.convert_batch(next(iter(loader)))
+        clamps = build_clamps(batch, structure, clamp_target=True)
+        state = initialize_graph_state(
+            structure, batch["x"].shape[0], rng_key, clamps=clamps, params=params
+        )
+        opt_state = optimizer.init(params)  # No optimizer.update or weight changes.
+        metrics = {"energy": 1.0, "target_energy": 1.0}
+        ctx = EpochContext(
+            epoch_idx=0,
+            step=0,
+            params=params,
+            opt_state=opt_state,
+            structure=structure,
+            config=config,
+            rng_key=rng_key,
+            metrics=metrics,
+            algorithm=kwargs["algorithm"],
+            epoch_key=jax.random.fold_in(rng_key, 0),
+        )
+        if kwargs["iter_callback"] is not None:
+            kwargs["iter_callback"](
+                IterContext(
+                    **ctx._asdict(),
+                    batch_idx=0,
+                    state=state,
+                    batch_key=rng_key,
+                    batch=batch,
+                )
+            )
+        epoch_result = kwargs["epoch_callback"](ctx)
+        return TrainResult(params, opt_state, 0, [[metrics]], [epoch_result])
+
+    monkeypatch.setattr(demo, "train", fake_train)
+    return calls
 
 
 def test_image_classification_loader_shapes_and_dtype(demo):
@@ -51,12 +95,18 @@ def test_image_classification_loader_shapes_and_dtype(demo):
 def test_image_classification_loader_shuffle_is_seeded(demo):
     images = np.arange(20, dtype=np.float32).reshape(20, 1, 1, 1)
     labels = np.eye(10, dtype=np.float32)[np.arange(20) % 10]
-    a = demo.ImageClassificationLoader(images, labels, batch_size=5, shuffle=True, seed=3)
-    b = demo.ImageClassificationLoader(images, labels, batch_size=5, shuffle=True, seed=3)
+    a = demo.ImageClassificationLoader(
+        images, labels, batch_size=5, shuffle=True, seed=3
+    )
+    b = demo.ImageClassificationLoader(
+        images, labels, batch_size=5, shuffle=True, seed=3
+    )
     first_a, _ = next(iter(a))
     first_b, _ = next(iter(b))
     np.testing.assert_array_equal(first_a, first_b)
-    c = demo.ImageClassificationLoader(images, labels, batch_size=5, shuffle=True, seed=99)
+    c = demo.ImageClassificationLoader(
+        images, labels, batch_size=5, shuffle=True, seed=99
+    )
     first_c, _ = next(iter(c))
     assert not np.array_equal(first_a, first_c)
 
@@ -97,7 +147,13 @@ def _tiny_structure(demo, dropout_rate=0.0):
     )
 
 
-def test_evaluate_pcn_classification_clamps_x_not_y(demo):
+def test_evaluate_pcn_classification_clamps_x_not_y(demo, monkeypatch):
+    import fabricpc.training.trainer as trainer
+
+    def no_settling(*args, **kwargs):
+        pytest.fail("classification evaluation must not settle free CE targets")
+
+    monkeypatch.setattr(trainer, "run_inference", no_settling)
     structure = _tiny_structure(demo, dropout_rate=0.0)
     params = initialize_params(structure, jax.random.PRNGKey(0))
     images = np.zeros((4, 8, 8, 1), dtype=np.float32)
@@ -111,6 +167,20 @@ def test_evaluate_pcn_classification_clamps_x_not_y(demo):
     assert "accuracy" in metrics
     assert 0.0 <= metrics["accuracy"] <= 1.0
     assert np.isfinite(metrics["energy"])
+    assert np.isfinite(metrics["target_energy"])
+    state = initialize_graph_state(
+        structure,
+        4,
+        jax.random.PRNGKey(1),
+        clamps={"image_input": jnp.asarray(images)},
+        params=params,
+    )
+    head = state.nodes["classifier_head"].z_mu
+    expected_accuracy = jnp.mean(jnp.argmax(head, -1) == jnp.argmax(labels, -1))
+    assert metrics["accuracy"] == pytest.approx(float(expected_accuracy))
+    energy = structure.nodes["classifier_head"].node_info.energy
+    expected_loss = type(energy).energy(jnp.asarray(labels), head, energy.config)
+    assert metrics["target_energy"] == pytest.approx(float(jnp.mean(expected_loss)))
 
 
 def test_dropout_aware_loader_skips_when_rate_zero(demo):
@@ -128,6 +198,23 @@ def test_dropout_aware_loader_skips_when_rate_zero(demo):
     batch_images, batch_labels = batch
     assert batch_images.shape == (4, 8, 8, 1)
     assert batch_labels.shape == (4, 10)
+
+
+def test_dropout_loader_honors_task_rate_with_zero_global_rate(demo):
+    structure = _tiny_structure(demo, dropout_rate=0.1)
+    rates = {task: 0.5 for task in structure.task_map if task.startswith("dropout_")}
+    structure = structure._replace(
+        config={**structure.config, "dropout_rate": 0.0, "dropout_rates": rates}
+    )
+    data = [
+        (np.zeros((2, 8, 8, 1), dtype=np.float32), np.eye(10, dtype=np.float32)[:2])
+    ]
+    wrapped = demo.DropoutAwareLoader(data, structure, seed=0, training=True)
+    assert wrapped._inject_masks
+    batch = next(iter(wrapped))
+    for task in rates:
+        assert jnp.any(batch[task] == 0)
+        assert jnp.any(batch[task] == 2)
 
 
 def test_dropout_aware_loader_injects_task_named_masks(demo):
@@ -183,11 +270,12 @@ def test_backprop_forward_clamps_dropout_masks(demo):
     assert isinstance(batch, dict)
     dropout_tasks = [k for k in structure.task_map if k.startswith("dropout_")]
     assert dropout_tasks
-    state = compute_forward_pass(
-        params,
+    state = initialize_graph_state(
         structure,
-        {k: jnp.array(v) for k, v in batch.items()},
+        2,
         jax.random.PRNGKey(0),
+        clamps=build_clamps(batch, structure, clamp_target=True),
+        params=params,
     )
     for task_name in dropout_tasks:
         node = structure.task_map[task_name]
@@ -198,7 +286,7 @@ def test_backprop_forward_clamps_dropout_masks(demo):
         )
 
 
-def test_quick_synthetic_pc_and_backprop_write_outputs(demo, tmp_path):
+def test_quick_synthetic_pc_and_backprop_write_outputs(demo, tmp_path, stub_training):
     out = tmp_path / "runs"
     shared = [
         "--quick",
@@ -228,6 +316,7 @@ def test_quick_synthetic_pc_and_backprop_write_outputs(demo, tmp_path):
     ]
     assert demo.main(["--mode", "pc", *shared]) == 0
     assert demo.main(["--mode", "backprop", *shared]) == 0
+    assert [algorithm for _, algorithm in stub_training] == ["pc", "backprop"]
 
     for mode in ("pc", "backprop"):
         tag = f"{mode}_mnist_seed0"
@@ -258,7 +347,7 @@ def test_quick_synthetic_pc_and_backprop_write_outputs(demo, tmp_path):
             assert history["train_loss"]
 
 
-def test_analyze_vit_results_from_demo_outputs(demo, tmp_path):
+def test_analyze_vit_results_from_demo_outputs(demo, tmp_path, stub_training):
     out = tmp_path / "runs"
     argv = [
         "--quick",
@@ -299,3 +388,68 @@ def test_analyze_vit_results_from_demo_outputs(demo, tmp_path):
     assert analyze.main(["--runs-dir", str(out)]) == 0
     assert (out / "plots" / "pc_vs_backprop_comparison.png").is_file()
     assert (out / "plots" / "comparison_table.txt").is_file()
+    # Different seeds aggregate, but different solvers/evaluation procedures do not.
+    run = json.loads((out / "metrics" / "metrics_pc_cifar10_seed0.json").read_text())
+    other_seed = {**run, "seed": 1, "config": {**run["config"], "seed": 1}}
+    epc = {**run, "config": {**run["config"], "solver": "epc"}}
+    grouped = analyze.group_runs([run, other_seed, epc])
+    assert sorted(len(group) for group in grouped.values()) == [1, 2]
+
+
+def test_epc_option_wires_solver_and_checkpoint_metadata(demo, tmp_path, stub_training):
+    import pickle
+    from fabricpc.core.inference_epc import EPCInference
+
+    assert (
+        demo.main(
+            [
+                "--mode",
+                "pc",
+                "--solver",
+                "epc",
+                "--quick",
+                "--synthetic",
+                "--dataset",
+                "mnist",
+                "--depth",
+                "1",
+                "--embed_dim",
+                "8",
+                "--num_heads",
+                "2",
+                "--mlp_dim",
+                "16",
+                "--batch_size",
+                "2",
+                "--dropout_rate",
+                "0",
+                "--disable_mupc",
+                "--eta_infer",
+                "0.0001",
+                "--infer_steps",
+                "1",
+                "--verbose",
+                "--output-dir",
+                str(tmp_path),
+            ]
+        )
+        == 0
+    )
+    structure, algorithm = stub_training[0]
+    assert algorithm == "pc"
+    solver = structure.config["inference"]
+    assert isinstance(solver, EPCInference)
+    assert solver.config["eta_infer"] == pytest.approx(1e-4)
+    assert solver.config["infer_steps"] == 1
+    checkpoint = tmp_path / "checkpoints" / "ckpt_pc_epc_mnist_seed0.pkl"
+    with checkpoint.open("rb") as handle:
+        config = pickle.load(handle)["config"]
+    assert config["solver"] == "epc"
+    assert config["evaluation"] == "feedforward"
+    assert config["seed"] == 0
+    assert config["max_norm"] is None
+
+
+def test_backprop_rejects_unused_epc_option(demo):
+    with pytest.raises(SystemExit):
+        demo.parse_args(["--mode", "backprop", "--solver", "epc"])

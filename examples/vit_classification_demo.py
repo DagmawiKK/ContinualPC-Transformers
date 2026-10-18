@@ -1,8 +1,7 @@
 """PC-ViT image classification: predictive coding vs backpropagation.
 
-Trains ``create_vit_classifier`` on MNIST or CIFAR-10 with either
-``train_pcn`` (iterative inference) or ``train_backprop`` (single
-forward pass).
+Trains ``create_vit_classifier`` on MNIST or CIFAR-10 with the unified
+``train(..., algorithm="pc"|"backprop")`` interface.
 
 Architecture::
 
@@ -13,7 +12,10 @@ Architecture::
       → ClassTokenReadout
       → Linear head (Softmax + CE)
 
-Inference uses ``InferenceSGDNormClip`` (mixed Gaussian+CE energy).
+PC uses ``InferenceSGDNormClip`` by default, or ``--solver epc`` for
+error-coordinate inference. The ePC rate needs separate tuning; a stable sPC
+rate need not be stable for ePC. Evaluation is always feedforward: it never
+optimizes an unconstrained categorical target.
 Dropout masks are graph inputs injected by ``DropoutAwareLoader``.
 
 Usage::
@@ -39,20 +41,12 @@ Usage::
 
 import argparse
 import json
-import os
 import pickle
-import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional, Tuple
 
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-
-from jax_setup import set_jax_flags_before_importing_jax
-
-set_jax_flags_before_importing_jax()
+from fabricpc import setup_jax
 
 import jax
 import jax.numpy as jnp
@@ -61,17 +55,20 @@ import optax
 
 import matplotlib
 
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-
-from fabricpc.core.inference import InferenceSGDNormClip, run_inference
+from fabricpc.core.inference import InferenceSGDNormClip
+from fabricpc.core.inference_epc import EPCInference
 from fabricpc.core.types import GraphParams, GraphStructure
 from fabricpc.graph_initialization import initialize_params
-from fabricpc.graph_initialization.state_initializer import initialize_graph_state
 from fabricpc.nodes.vit import create_vit_classifier
-from fabricpc.training.train import _convert_batch, train_pcn
-from fabricpc.training.train_autoregressive import create_dropout_clamps
-from fabricpc.training.train_backprop import evaluate_backprop, train_backprop
+from fabricpc.training import EpochContext, IterContext, convert_batch, evaluate, train
+from fabricpc.training.metrics import default_metrics
+from fabricpc.utils.helpers import create_dropout_clamps
+
+setup_jax()
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402 -- select headless backend first
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 
 DATASET_SPECS: Dict[str, Dict[str, Any]] = {
     "mnist": {
@@ -91,13 +88,14 @@ _CIFAR10_URL = "https://www.cs.toronto.edu/~kriz/cifar-10-python.tar.gz"
 
 # Data
 
+
 def _one_hot(labels: np.ndarray, num_classes: int) -> np.ndarray:
     idx = np.asarray(labels).reshape(-1).astype(np.int64)
     return np.eye(num_classes, dtype=np.float32)[idx]
 
 
 class ImageClassificationLoader:
-    """Yield ``(images, labels)`` batches. Compatible with ``_convert_batch``.
+    """Yield ``(images, labels)`` batches. Compatible with ``convert_batch``.
 
     Images are ``(B, H, W, C)`` float32 in ``[0, 1]``. Labels are ``(B, K)``
     float32 one-hot. Shuffle uses a NumPy RNG so epochs are reproducible
@@ -217,7 +215,7 @@ class DropoutAwareLoader:
     """Inject ViT dropout-mask clamps into ``x``/``y`` batches.
 
     ``create_dropout_clamps`` keys masks by *node* name (Bernoulli inverted
-    dropout in train, ones in eval). ``train_pcn`` looks up *task* names in
+    dropout in train, ones in eval). The unified trainer looks up *task* names in
     the batch dict, so this wrapper rewrites them to ``dropout_*`` task keys.
 
     When ``dropout_rate`` is 0 (or the graph has no ``dropout_*`` tasks)
@@ -239,7 +237,11 @@ class DropoutAwareLoader:
             sorted(key for key in structure.task_map if key.startswith("dropout_"))
         )
         self._dropout_rate = float(structure.config.get("dropout_rate", 0.0))
-        self._inject_masks = bool(self._dropout_tasks) and self._dropout_rate > 0.0
+        rates = structure.config.get("dropout_rates", {})
+        self._inject_masks = any(
+            float(rates.get(task, self._dropout_rate)) > 0.0
+            for task in self._dropout_tasks
+        )
         self._node_to_task = {node: task for task, node in structure.task_map.items()}
         self._pass = 0
 
@@ -255,7 +257,7 @@ class DropoutAwareLoader:
         rng = jax.random.fold_in(jax.random.PRNGKey(self.seed), self._pass)
         self._pass += 1
         for batch_data in self.loader:
-            batch = _convert_batch(batch_data)
+            batch = convert_batch(batch_data)
             rng, mask_key = jax.random.split(rng)
             node_clamps = create_dropout_clamps(
                 self.structure,
@@ -440,61 +442,30 @@ def load_dataset(
 
 # Evaluation
 
+
 def evaluate_pcn_classification(
     params: GraphParams,
     structure: GraphStructure,
     test_loader: Iterable,
     rng_key: jax.Array,
 ) -> Dict[str, float]:
-    """Inference-only classification accuracy (and mean energy).
+    """Feedforward classification metrics for either training algorithm.
 
-    Clamps images on ``image_input`` and any ``dropout_*`` mask tasks.
-    Does **not** clamp ``classifier_head`` / ``y`` — PC inference settles
-    the unclamped head, then we read ``z_mu`` (softmax probabilities;
-    argmax-equivalent to logits).
+    Images/masks are clamped, labels are used only for scoring predictions.
+    ``algorithm="backprop"`` selects the evaluator's feedforward path, not
+    weight learning. Running a positive-step solve with a free CE target
+    would instead optimize unconstrained pseudo-labels. Include internal
+    energy separately from the label-scored ``target_energy``.
     """
-    y_node = structure.task_map["y"]
-
-    def step(params_obj, batch, key):
-        batch_size = batch["x"].shape[0]
-        clamps = {}
-        for task_name, task_value in batch.items():
-            if task_name in structure.task_map and task_name != "y":
-                clamps[structure.task_map[task_name]] = task_value
-        state = initialize_graph_state(
-            structure, batch_size, key, clamps=clamps, params=params_obj
-        )
-        final_state = run_inference(params_obj, state, clamps, structure)
-        energy = jnp.array(0.0)
-        for node_name, node in structure.nodes.items():
-            if node.node_info.in_degree > 0:
-                energy = energy + jnp.sum(final_state.nodes[node_name].energy)
-        predictions = final_state.nodes[y_node].z_mu
-        pred_labels = jnp.argmax(predictions, axis=-1)
-        true_labels = jnp.argmax(batch["y"], axis=-1)
-        correct = jnp.sum(pred_labels == true_labels)
-        return energy / batch_size, correct, batch_size
-
-    jit_step = jax.jit(step)
-
-    total_energy = 0.0
-    total_correct = 0
-    total_samples = 0
-    for batch_idx, batch_data in enumerate(test_loader):
-        batch = _convert_batch(batch_data)
-        avg_energy, correct, batch_size = jit_step(
-            params, batch, jax.random.fold_in(rng_key, batch_idx)
-        )
-        total_energy += float(avg_energy) * int(batch_size)
-        total_correct += int(correct)
-        total_samples += int(batch_size)
-
-    if total_samples == 0:
-        return {"energy": 0.0, "accuracy": 0.0}
-    return {
-        "energy": total_energy / total_samples,
-        "accuracy": total_correct / total_samples,
-    }
+    return evaluate(
+        params,
+        structure,
+        test_loader,
+        {},
+        rng_key,
+        algorithm="backprop",
+        metrics=default_metrics(structure, "pc"),
+    )
 
 
 def count_params(params: GraphParams) -> int:
@@ -565,6 +536,7 @@ def jsonable(obj: Any) -> Any:
 
 # CLI
 
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="PC-ViT vs backprop on MNIST / CIFAR-10"
@@ -613,6 +585,13 @@ def parse_args(argv=None):
         help="PC inference step size (sanity tests: ~1e-3, not 0.02)",
     )
     parser.add_argument("--infer_steps", type=int, default=20)
+    parser.add_argument(
+        "--solver",
+        choices=("spc", "epc"),
+        default="spc",
+        help="PC solver: clipped state updates (spc) or error updates (epc). "
+        "ePC does not use --max_norm; tune --eta_infer separately.",
+    )
     parser.add_argument("--dropout_rate", type=float, default=0.1)
     parser.add_argument(
         "--augment",
@@ -671,7 +650,10 @@ def parse_args(argv=None):
         default=None,
         help="Cache directory for dataset downloads",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.mode == "backprop" and args.solver != "spc":
+        parser.error("--solver epc requires --mode pc")
+    return args
 
 
 def main(argv=None) -> int:
@@ -701,7 +683,8 @@ def main(argv=None) -> int:
     print(
         f"{args.mode} mode: {n_devices} device(s) {jax.devices()} | "
         f"dataset={args.dataset} image_shape={spec['image_shape']} "
-        f"P={patch_size}"
+        f"P={patch_size} solver={args.solver if use_pc else 'none'} | "
+        "evaluation=feedforward"
     )
 
     if args.synthetic:
@@ -734,12 +717,17 @@ def main(argv=None) -> int:
             f"batch_size={args.batch_size}"
         )
 
-    inference = InferenceSGDNormClip(
-        eta_infer=args.eta_infer,
-        infer_steps=args.infer_steps,
-        max_norm=args.max_norm,
-        latent_decay=0.0,
-    )
+    if args.solver == "epc":
+        inference = EPCInference(
+            eta_infer=args.eta_infer, infer_steps=args.infer_steps, latent_decay=0.0
+        )
+    else:
+        inference = InferenceSGDNormClip(
+            eta_infer=args.eta_infer,
+            infer_steps=args.infer_steps,
+            max_norm=args.max_norm,
+            latent_decay=0.0,
+        )
     structure = create_vit_classifier(
         image_shape=spec["image_shape"],
         patch_size=patch_size,
@@ -791,91 +779,68 @@ def main(argv=None) -> int:
             alpha=0.01,
         )
     optimizer = optax.adamw(schedule, weight_decay=args.weight_decay)
-    train_config = {"num_epochs": args.epochs, "loss_type": "cross_entropy"}
+    train_config = {"num_epochs": args.epochs}
 
     train_energy_hist: list = []
     train_loss_hist: list = []
     test_acc_hist: list = []
-    batch_values: list = []
     start = time.time()
 
-    def iter_callback(epoch_idx, batch_idx, value):
-        batch_values.append(float(value))
-        if args.verbose and (batch_idx + 1) % 20 == 0:
+    def iter_callback(ctx: IterContext):
+        value = ctx.metrics["energy"]
+        if (ctx.batch_idx + 1) % 20 == 0:
             kind = "Energy" if use_pc else "Loss"
             print(
-                f"Epoch {epoch_idx + 1} | Batch {batch_idx + 1} | "
+                f"Epoch {ctx.epoch_idx + 1} | Batch {ctx.batch_idx + 1} | "
                 f"{kind}: {float(value):.4f}"
             )
         return value
 
-    def epoch_callback(epoch_idx, cb_params, cb_structure, cb_config, cb_rng):
-        avg = float(sum(batch_values) / len(batch_values)) if batch_values else 0.0
-        batch_values.clear()
+    def epoch_callback(ctx: EpochContext):
+        avg = float(ctx.metrics["energy"])
         if use_pc:
             train_energy_hist.append(avg)
         else:
             train_loss_hist.append(avg)
 
-        if use_pc:
-            metrics = evaluate_pcn_classification(
-                cb_params, cb_structure, test_loader, cb_rng
-            )
-        else:
-            metrics = evaluate_backprop(
-                cb_params, cb_structure, test_loader, cb_config, cb_rng
-            )
+        metrics = evaluate_pcn_classification(
+            ctx.params, ctx.structure, test_loader, eval_key
+        )
         acc = float(metrics["accuracy"])
         test_acc_hist.append(acc)
         elapsed = time.time() - start
         train_tag = "energy" if use_pc else "loss"
         print(
-            f"  [epoch {epoch_idx + 1}/{args.epochs}] train_{train_tag}={avg:.4f}  "
+            f"  [epoch {ctx.epoch_idx + 1}/{args.epochs}] train_{train_tag}={avg:.4f}  "
             f"test_acc={acc * 100:.2f}%  wall={elapsed:.1f}s"
         )
         return acc
 
-    if use_pc:
-        trained_params, _, _ = train_pcn(
-            params,
-            structure,
-            train_loader,
-            optimizer,
-            train_config,
-            train_key,
-            verbose=args.verbose,
-            use_tqdm=True,
-            iter_callback=iter_callback,
-            epoch_callback=epoch_callback,
-        )
-    else:
-        trained_params, _, _ = train_backprop(
-            params,
-            structure,
-            train_loader,
-            optimizer,
-            train_config,
-            train_key,
-            verbose=args.verbose,
-            iter_callback=iter_callback,
-            epoch_callback=epoch_callback,
-        )
+    mesh = jax.make_mesh((n_devices,), ("data",)) if n_devices > 1 else None
+    result = train(
+        params,
+        structure,
+        train_loader,
+        optimizer,
+        train_config,
+        train_key,
+        algorithm=args.mode,
+        mesh=mesh,
+        verbose=True,
+        iter_callback=iter_callback if args.verbose else None,
+        epoch_callback=epoch_callback,
+    )
+    trained_params = result.params
 
     train_seconds = time.time() - start
     print(f"Training completed in {train_seconds:.1f}s")
 
     if test_acc_hist:
         final_acc = test_acc_hist[-1]
-    elif use_pc:
+    else:
         final_acc = float(
             evaluate_pcn_classification(
                 trained_params, structure, test_loader, eval_key
-            )["accuracy"]
-        )
-    else:
-        final_acc = float(
-            evaluate_backprop(
-                trained_params, structure, test_loader, train_config, eval_key
             )["accuracy"]
         )
     print(f"Test accuracy: {final_acc * 100:.2f}%")
@@ -889,9 +854,13 @@ def main(argv=None) -> int:
     for directory in (metrics_dir, ckpt_dir, plot_dir):
         directory.mkdir(parents=True, exist_ok=True)
 
-    tag = f"{args.mode}_{args.dataset}_seed{args.seed}"
+    mode_tag = "pc_epc" if use_pc and args.solver == "epc" else args.mode
+    tag = f"{mode_tag}_{args.dataset}_seed{args.seed}"
     config_record = {
         "mode": args.mode,
+        "solver": args.solver if use_pc else None,
+        "evaluation": "feedforward",
+        "seed": args.seed,
         "dataset": args.dataset,
         "depth": args.depth,
         "embed_dim": args.embed_dim,
@@ -908,7 +877,7 @@ def main(argv=None) -> int:
         "gaussian_precision": args.gaussian_precision,
         "output_precision": args.output_precision,
         "use_mupc": not args.disable_mupc,
-        "max_norm": args.max_norm,
+        "max_norm": args.max_norm if use_pc and args.solver == "spc" else None,
         "patch_size": patch_size,
         "ln_eps": args.ln_eps,
         "image_shape": list(spec["image_shape"]),
