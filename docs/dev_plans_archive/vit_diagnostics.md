@@ -91,3 +91,16 @@ records that path in `diagnostics_dir`. It contains:
 These snapshots are diagnostic states, not parameter checkpoints. The demo's
 existing final model checkpoint remains unchanged. Old multi-run probe scripts
 and stashed result archives are not restored or modified.
+
+## Verified checks
+
+```sh
+.venv/bin/python -m pytest tests/test_vit_graph.py tests/test_vit_epc.py \
+  tests/test_vit_logger.py tests/test_vit_classification_demo.py -q
+```
+
+Result: 78 passed. The combined run emits the existing `setup_jax` warning
+when tests import the demo after JAX backend initialization. Demo tests replace
+the trainer with a stub; logger tests only run tiny fixed-data inference and
+gradient calculations. Black and Ruff checks pass on the four changed Python
+modules/test modules. No training, dataset downloads, or remote pushes ran.

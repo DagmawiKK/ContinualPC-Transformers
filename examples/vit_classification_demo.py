@@ -17,6 +17,8 @@ error-coordinate inference. The ePC rate needs separate tuning; a stable sPC
 rate need not be stable for ePC. Evaluation is always feedforward: it never
 optimizes an unconstrained categorical target.
 Dropout masks are graph inputs injected by ``DropoutAwareLoader``.
+``--diagnostics`` adds a small fixed-data PC probe, recording energy, latents,
+and gradients under ``<output-dir>/diagnostics/`` without changing training.
 
 Usage::
 
@@ -629,6 +631,25 @@ def parse_args(argv=None):
     )
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument(
+        "--diagnostics",
+        action="store_true",
+        help="Save fixed-batch, label-clamped PC traces and bounded latent snapshots",
+    )
+    parser.add_argument(
+        "--diagnostic-every",
+        type=int,
+        default=1,
+        metavar="EPOCHS",
+        help="Probe every N epochs (default: 1); initialization and final epoch always recorded",
+    )
+    parser.add_argument(
+        "--diagnostic-batch-size",
+        type=int,
+        default=8,
+        metavar="N",
+        help="Fixed training-subset size (default: 8); raw snapshots keep one image",
+    )
+    parser.add_argument(
         "--output-dir",
         default="runs",
         help="Root for metrics/, checkpoints/, plots/",
@@ -653,6 +674,10 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.mode == "backprop" and args.solver != "spc":
         parser.error("--solver epc requires --mode pc")
+    if args.diagnostics and args.mode != "pc":
+        parser.error("--diagnostics records PC inference; use --mode pc")
+    if args.diagnostic_every < 1 or args.diagnostic_batch_size < 1:
+        parser.error("diagnostic frequency and batch size must be positive")
     return args
 
 
@@ -761,6 +786,26 @@ def main(argv=None) -> int:
         f"depth={args.depth}, dropout={args.dropout_rate}"
     )
 
+    output_dir = Path(args.output_dir)
+    if not output_dir.is_absolute():
+        output_dir = _REPO_ROOT / output_dir
+    mode_tag = "pc_epc" if use_pc and args.solver == "epc" else args.mode
+    tag = f"{mode_tag}_{args.dataset}_seed{args.seed}"
+    logger = None
+    if args.diagnostics:
+        from fabricpc.utils.vit_logger import ViTLogger
+
+        count = min(args.diagnostic_batch_size, len(x_train))
+        logger = ViTLogger(
+            structure,
+            output_dir / "diagnostics" / tag,
+            (x_train[:count], y_train[:count]),
+            jax.random.fold_in(eval_key, 1),
+            every=args.diagnostic_every,
+            metadata=vars(args),
+        )
+        logger.record(params, 0)
+
     steps_per_epoch = max(len(train_loader), 1)
     total_steps = max(args.epochs * steps_per_epoch, 1)
     warmup_steps = int(args.warmup_frac * total_steps)
@@ -814,6 +859,13 @@ def main(argv=None) -> int:
             f"  [epoch {ctx.epoch_idx + 1}/{args.epochs}] train_{train_tag}={avg:.4f}  "
             f"test_acc={acc * 100:.2f}%  wall={elapsed:.1f}s"
         )
+        if logger is not None:
+            logger.record(
+                ctx.params,
+                ctx.epoch_idx + 1,
+                final=ctx.epoch_idx + 1 == args.epochs,
+                test_metrics=metrics,
+            )
         return acc
 
     mesh = jax.make_mesh((n_devices,), ("data",)) if n_devices > 1 else None
@@ -845,17 +897,12 @@ def main(argv=None) -> int:
         )
     print(f"Test accuracy: {final_acc * 100:.2f}%")
 
-    output_dir = Path(args.output_dir)
-    if not output_dir.is_absolute():
-        output_dir = _REPO_ROOT / output_dir
     metrics_dir = output_dir / "metrics"
     ckpt_dir = output_dir / "checkpoints"
     plot_dir = output_dir / "plots"
     for directory in (metrics_dir, ckpt_dir, plot_dir):
         directory.mkdir(parents=True, exist_ok=True)
 
-    mode_tag = "pc_epc" if use_pc and args.solver == "epc" else args.mode
-    tag = f"{mode_tag}_{args.dataset}_seed{args.seed}"
     config_record = {
         "mode": args.mode,
         "solver": args.solver if use_pc else None,
@@ -916,6 +963,7 @@ def main(argv=None) -> int:
 
     final_metrics = {
         "mode": args.mode,
+        "diagnostics_dir": str(logger.path) if logger is not None else None,
         "dataset": args.dataset,
         "seed": args.seed,
         "n_params": n_params,

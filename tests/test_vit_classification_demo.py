@@ -330,6 +330,7 @@ def test_quick_synthetic_pc_and_backprop_write_outputs(demo, tmp_path, stub_trai
         assert curves_path.is_file(), curves_path
         payload = json.loads(metrics_path.read_text())
         assert payload["mode"] == mode
+        assert payload["diagnostics_dir"] is None
         assert payload["dataset"] == "mnist"
         assert payload["n_params"] > 0
         assert "test_accuracy" in payload
@@ -453,3 +454,78 @@ def test_epc_option_wires_solver_and_checkpoint_metadata(demo, tmp_path, stub_tr
 def test_backprop_rejects_unused_epc_option(demo):
     with pytest.raises(SystemExit):
         demo.parse_args(["--mode", "backprop", "--solver", "epc"])
+
+
+def test_diagnostics_write_fixed_probe_without_changing_initialization(
+    demo, tmp_path, stub_training
+):
+    import pickle
+
+    shared = [
+        "--mode",
+        "pc",
+        "--solver",
+        "epc",
+        "--quick",
+        "--synthetic",
+        "--dataset",
+        "mnist",
+        "--depth",
+        "1",
+        "--embed_dim",
+        "8",
+        "--num_heads",
+        "2",
+        "--mlp_dim",
+        "16",
+        "--batch_size",
+        "2",
+        "--dropout_rate",
+        "0",
+        "--disable_mupc",
+        "--infer_steps",
+        "1",
+    ]
+    for enabled in (False, True):
+        output = tmp_path / str(enabled)
+        flags = (
+            ["--diagnostics", "--diagnostic-every", "5", "--diagnostic-batch-size", "3"]
+            if enabled
+            else []
+        )
+        assert demo.main([*shared, *flags, "--output-dir", str(output)]) == 0
+
+    relative = "checkpoints/ckpt_pc_epc_mnist_seed0.pkl"
+    with (tmp_path / "False" / relative).open("rb") as handle:
+        without = pickle.load(handle)["params"]
+    with (tmp_path / "True" / relative).open("rb") as handle:
+        with_logger = pickle.load(handle)["params"]
+    for actual, original in zip(jax.tree.leaves(with_logger), jax.tree.leaves(without)):
+        np.testing.assert_array_equal(actual, original)
+    assert not (tmp_path / "False" / "diagnostics").exists()
+    metrics = json.loads(
+        (tmp_path / "True" / "metrics/metrics_pc_epc_mnist_seed0.json").read_text()
+    )
+    diagnostic_path = Path(metrics["diagnostics_dir"])
+    metadata = json.loads((diagnostic_path / "metadata.json").read_text())
+    assert metadata["probe_samples"] == 3
+    assert metadata["solver"] == "EPCInference"
+    rows = [
+        json.loads(line)
+        for line in (diagnostic_path / "trace.jsonl").read_text().splitlines()
+    ]
+    assert {row["epoch"] for row in rows} == {0, 1}  # Last epoch is always recorded.
+    assert rows[-1]["test_metrics"]["accuracy"] == metrics["test_accuracy"]
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--mode", "backprop", "--diagnostics"],
+        ["--diagnostic-every", "0"],
+        ["--diagnostic-batch-size", "0"],
+    ],
+)
+def test_invalid_diagnostic_options_fail_before_training(demo, flags):
+    with pytest.raises(SystemExit):
+        demo.parse_args(flags)
