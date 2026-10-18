@@ -21,17 +21,19 @@ from fabricpc.nodes.transformer import TransformerBlock
 from fabricpc.nodes.identity import IdentityNode
 from fabricpc.nodes.transformer_v2 import (
     EmbeddingNode,
-    MhaResidualNode,
-    LnMlp1Node,
-    Mlp2ResidualNode,
     VocabProjectionNode,
 )
+from fabricpc.nodes.mha_residual import MhaResidualNode
+from fabricpc.nodes.ln_mlp1 import LnMlp1Node
+from fabricpc.nodes.mlp2_residual import Mlp2ResidualNode
 from fabricpc.nodes.storkey_hopfield import StorkeyHopfield
 from fabricpc.nodes.skip_connection import SkipConnection
 from fabricpc.nodes.linear_residual import LinearResidual
 from fabricpc.nodes.convolutional import ConvNode
 from fabricpc.nodes.pooling import MaxPool, AvgPool
 from fabricpc.nodes.patch_embed import PatchEmbeddingNode
+from fabricpc.nodes.class_token_readout import ClassTokenReadoutNode
+from fabricpc.nodes.vit import create_vit_classifier
 from fabricpc.nodes.learned_position_embedding import (
     LearnedPositionEmbeddingNode,
     interpolate_position_embeddings,
@@ -61,6 +63,8 @@ __all__ = [
     "SkipConnection",
     "LinearResidual",
     "PatchEmbeddingNode",
+    "ClassTokenReadoutNode",
+    "create_vit_classifier",
     "LearnedPositionEmbeddingNode",
     "interpolate_position_embeddings",
 ]

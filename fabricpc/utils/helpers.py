@@ -1,3 +1,4 @@
+import jax
 from jax import numpy as jnp
 
 
@@ -37,11 +38,43 @@ def apply_dropout_mask(
     return x * inputs[mask_key]
 
 
+def create_dropout_clamps(structure, batch_size, rng_key, training):
+    """Sample node-named masks once per batch, fixed throughout inference.
+
+    Tasks named ``dropout_*`` identify mask sources. Training uses inverted
+    Bernoulli dropout; evaluation uses ones. Task-specific ``dropout_rates``
+    override the graph's common ``dropout_rate`` when present.
+    """
+    tasks = sorted(k for k in structure.task_map if k.startswith("dropout_"))
+    if not tasks:
+        return {}
+    rates = structure.config.get("dropout_rates", {})
+    default_rate = structure.config.get("dropout_rate", 0.0)
+    clamps = {}
+    for task, key in zip(tasks, jax.random.split(rng_key, len(tasks))):
+        rate = float(rates.get(task, default_rate))
+        if not 0.0 <= rate < 1.0:
+            raise ValueError(f"dropout_rate for {task} must be in [0, 1), got {rate}")
+        node = structure.task_map[task]
+        shape = (batch_size, *structure.nodes[node].node_info.shape)
+        if training and rate > 0.0:
+            mask = jax.random.bernoulli(key, 1.0 - rate, shape)
+            clamps[node] = mask.astype(jnp.float32) / (1.0 - rate)
+        else:
+            clamps[node] = jnp.ones(shape, dtype=jnp.float32)
+    return clamps
+
+
 def validate_ln_eps(name: str, value: float) -> float:
     """Validate that a LayerNorm epsilon is a positive float.
 
     Returns the value cast to float.
     """
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not jnp.isfinite(value) or value <= 0.0:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not jnp.isfinite(value)
+        or value <= 0.0
+    ):
         raise ValueError(f"{name} must be a positive float, got {value!r}")
     return float(value)

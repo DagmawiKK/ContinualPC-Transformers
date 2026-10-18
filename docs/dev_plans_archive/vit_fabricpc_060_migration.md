@@ -40,7 +40,9 @@ are part of this migration.
    Keep validation, numerical predictions, initialization, and gradient tests.
 4. `nodes/vit.py` and `tests/test_vit_graph.py`: use the upstream graph and
    training interfaces. Check feedforward predictions, masks, and small
-   label-clamped ePC inference without optimizer updates.
+   label-clamped ePC inference without optimizer updates. Keep batch mask
+   generation in `utils/helpers.py`, not a replacement trainer; preserve
+   sorted task/key assignment and support task-specific rate overrides.
 5. `examples/vit_classification_demo.py` and its tests: replace retired trainer
    imports with the unified `train`/`evaluate` interface and packaged JAX setup.
    Keep image loaders, normalization, augmentation, output artifacts, and

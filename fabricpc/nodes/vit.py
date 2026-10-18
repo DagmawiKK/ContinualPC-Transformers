@@ -8,9 +8,9 @@ non-causal and uses absolute positions from the stem. The head uses
 
 When enabled, dropout uses one clamped mask per attention output, MLP1 output,
 and MLP2 projection. Masks are supplied through ``task_map`` using
-``create_dropout_clamps``; they are not sampled here. Unclamped masks retain
-their ``OnesInitializer`` latents, making evaluation identity-dropout by
-default.
+``fabricpc.utils.helpers.create_dropout_clamps``; they are not sampled here.
+Unclamped masks retain their ``OnesInitializer`` latents, making evaluation
+identity-dropout by default.
 """
 
 from typing import Any, Dict, Optional, Tuple
@@ -82,6 +82,7 @@ class WeightedCrossEntropyEnergy(CrossEntropyEnergy):
     def grad_latent(z_latent, z_mu, config: Dict[str, Any] = None):
         weight = config.get("weight", 1.0) if config else 1.0
         return weight * CrossEntropyEnergy.grad_latent(z_latent, z_mu, config)
+
 
 # MODEL BUILDER
 

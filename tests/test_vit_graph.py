@@ -25,7 +25,7 @@ from fabricpc.nodes.vit import _block_weight_initializer
 from fabricpc.nodes.ln_mlp1 import LnMlp1Node
 from fabricpc.nodes.mha_residual import MhaResidualNode
 from fabricpc.nodes.mlp2_residual import Mlp2ResidualNode
-from fabricpc.training import create_dropout_clamps
+from fabricpc.utils.helpers import create_dropout_clamps
 
 
 def _inference():
@@ -480,7 +480,9 @@ class TestVitGraphDropout:
         so the resulting energy must differ. This exercises the real clamping
         code rather than asserting on its source text.
         """
-        from fabricpc.training.train import get_graph_param_gradient
+        from fabricpc.core.energy import graph_energy
+        from fabricpc.core.inference import run_inference
+        from fabricpc.training import build_clamps, pc_weight_gradients
 
         structure = _tiny_vit(depth=1, dropout_rate=0.5)
         params = initialize_params(structure, rng_key)
@@ -490,7 +492,7 @@ class TestVitGraphDropout:
         mlp_dim = structure.config["mlp_dim"]
         batch = {
             "x": jax.random.normal(rng_key, (2, h, w, c)),
-            "y": jnp.zeros((2, structure.config["num_classes"])),
+            "y": jax.nn.one_hot(jnp.array([0, 1]), structure.config["num_classes"]),
         }
 
         def energy_with(scale):
@@ -498,9 +500,14 @@ class TestVitGraphDropout:
             full["dropout_L0_mha"] = jnp.full((2, seq_len, embed_dim), scale)
             full["dropout_L0_mlp1"] = jnp.full((2, seq_len, mlp_dim), scale)
             full["dropout_L0_mlp2"] = jnp.full((2, seq_len, embed_dim), scale)
-            _, energy, state = get_graph_param_gradient(
-                params, full, structure, rng_key
+            clamps = build_clamps(full, structure, clamp_target=True)
+            state = initialize_graph_state(
+                structure, 2, rng_key, clamps=clamps, params=params
             )
+            state = run_inference(params, state, clamps, structure)
+            grads = pc_weight_gradients(params, state, structure, clamps)
+            assert all(jnp.all(jnp.isfinite(g)) for g in jax.tree.leaves(grads))
+            energy = graph_energy(state, structure)
             return float(energy), state
 
         kept, kept_state = energy_with(1.0)
