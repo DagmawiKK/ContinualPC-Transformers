@@ -20,7 +20,7 @@ from fabricpc.graph_initialization.state_initializer import (
     FeedforwardStateInit,
     initialize_graph_state,
 )
-from fabricpc.nodes import create_vit_classifier
+from fabricpc.nodes.vit import create_vit_classifier
 from fabricpc.nodes.vit import _block_weight_initializer
 from fabricpc.nodes.ln_mlp1 import LnMlp1Node
 from fabricpc.nodes.mha_residual import MhaResidualNode

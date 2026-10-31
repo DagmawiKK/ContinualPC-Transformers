@@ -14,6 +14,7 @@ Architecture::
       → Linear head (Softmax + CE)
 
 Inference uses ``InferenceSGDNormClip`` (mixed Gaussian+CE energy).
+``--solver inertial --momentum 0.9`` selects plain, unclipped heavy-ball PC.
 Dropout masks are graph inputs injected by ``DropoutAwareLoader``.
 
 Usage::
@@ -65,6 +66,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from fabricpc.core.inference import InferenceSGDNormClip, run_inference
+from fabricpc.core.inference_inertial import InferenceInertial
 from fabricpc.core.types import GraphParams, GraphStructure
 from fabricpc.graph_initialization import initialize_params
 from fabricpc.graph_initialization.state_initializer import initialize_graph_state
@@ -90,6 +92,7 @@ _MNIST_NPZ_URL = "https://storage.googleapis.com/tensorflow/tf-keras-datasets/mn
 _CIFAR10_URL = "https://www.cs.toronto.edu/~kriz/cifar-10-python.tar.gz"
 
 # Data
+
 
 def _one_hot(labels: np.ndarray, num_classes: int) -> np.ndarray:
     idx = np.asarray(labels).reshape(-1).astype(np.int64)
@@ -440,6 +443,7 @@ def load_dataset(
 
 # Evaluation
 
+
 def evaluate_pcn_classification(
     params: GraphParams,
     structure: GraphStructure,
@@ -565,6 +569,7 @@ def jsonable(obj: Any) -> Any:
 
 # CLI
 
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="PC-ViT vs backprop on MNIST / CIFAR-10"
@@ -613,6 +618,18 @@ def parse_args(argv=None):
         help="PC inference step size (sanity tests: ~1e-3, not 0.02)",
     )
     parser.add_argument("--infer_steps", type=int, default=20)
+    parser.add_argument(
+        "--solver",
+        choices=("spc", "inertial"),
+        default="spc",
+        help="PC inference: existing clipped sPC or plain unclipped inertia",
+    )
+    parser.add_argument(
+        "--momentum",
+        type=float,
+        default=0.9,
+        help="Heavy-ball velocity retention in [0, 1), used only by --solver inertial",
+    )
     parser.add_argument("--dropout_rate", type=float, default=0.1)
     parser.add_argument(
         "--augment",
@@ -646,7 +663,7 @@ def parse_args(argv=None):
         "--max_norm",
         type=float,
         default=5.0,
-        help="InferenceSGDNormClip per-node grad clip",
+        help="sPC per-node grad clip; inertial inference is unclipped",
     )
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument(
@@ -671,7 +688,12 @@ def parse_args(argv=None):
         default=None,
         help="Cache directory for dataset downloads",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.mode != "pc" and args.solver == "inertial":
+        parser.error("--solver inertial requires --mode pc")
+    if args.solver == "inertial" and not 0 <= args.momentum < 1:
+        parser.error("--momentum must be in [0, 1)")
+    return args
 
 
 def main(argv=None) -> int:
@@ -734,12 +756,22 @@ def main(argv=None) -> int:
             f"batch_size={args.batch_size}"
         )
 
-    inference = InferenceSGDNormClip(
-        eta_infer=args.eta_infer,
-        infer_steps=args.infer_steps,
-        max_norm=args.max_norm,
-        latent_decay=0.0,
-    )
+    if args.solver == "inertial":
+        inference = InferenceInertial(
+            eta_infer=args.eta_infer,
+            infer_steps=args.infer_steps,
+            momentum=args.momentum,
+        )
+        print(
+            f"Inertial PC: momentum={args.momentum:g}, unclipped (--max_norm is unused)"
+        )
+    else:
+        inference = InferenceSGDNormClip(
+            eta_infer=args.eta_infer,
+            infer_steps=args.infer_steps,
+            max_norm=args.max_norm,
+            latent_decay=0.0,
+        )
     structure = create_vit_classifier(
         image_shape=spec["image_shape"],
         patch_size=patch_size,
@@ -889,9 +921,12 @@ def main(argv=None) -> int:
     for directory in (metrics_dir, ckpt_dir, plot_dir):
         directory.mkdir(parents=True, exist_ok=True)
 
-    tag = f"{args.mode}_{args.dataset}_seed{args.seed}"
+    mode_tag = "pc_inertial" if use_pc and args.solver == "inertial" else args.mode
+    tag = f"{mode_tag}_{args.dataset}_seed{args.seed}"
     config_record = {
         "mode": args.mode,
+        "solver": args.solver if use_pc else None,
+        "momentum": args.momentum if use_pc and args.solver == "inertial" else None,
         "dataset": args.dataset,
         "depth": args.depth,
         "embed_dim": args.embed_dim,
@@ -908,7 +943,7 @@ def main(argv=None) -> int:
         "gaussian_precision": args.gaussian_precision,
         "output_precision": args.output_precision,
         "use_mupc": not args.disable_mupc,
-        "max_norm": args.max_norm,
+        "max_norm": None if args.solver == "inertial" else args.max_norm,
         "patch_size": patch_size,
         "ln_eps": args.ln_eps,
         "image_shape": list(spec["image_shape"]),

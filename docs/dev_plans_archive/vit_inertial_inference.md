@@ -66,3 +66,44 @@ local PC weight gradients remain finite on a tiny label-clamped ViT.
 Demo wiring/artifact checks replace both trainers with stubs. Existing demo
 smoke tests that actually train are excluded. Do not download datasets, run
 training, restore stashes, or change dependencies for this implementation.
+
+The existing `test_vit_graph.py` imported the builder from a namespace that
+does not export it on this baseline. Correct that test's import to
+`fabricpc.nodes.vit`; do not change node exports or the builder itself.
+
+## Usage
+
+Select inertia in the original demo with `--mode pc --solver inertial
+--momentum 0.9`. Use `--eta_infer` and `--infer_steps` to tune the transient
+dynamics. `--max_norm` does not apply to this unclipped method. Keeping muPC
+disabled is useful when first isolating the momentum effect, but is not a
+requirement of the solver. No extra preconditioner or global ePC pass is added.
+
+The implementation branch is `codex/vit-inertial`; `eyasu/vit` remains at the
+original baseline. Inertial artifacts use `pc_inertial_<dataset>_seed<seed>`;
+the default sPC/backprop artifact names are unchanged.
+
+## Known baseline limitation
+
+The broader run found `test_backprop_forward_clamps_dropout_masks` failing:
+backprop's forward helper leaves mask sources at ones instead of honoring the
+supplied mask clamps. The same failure was reproduced by executing the original
+demo and test from git commit `0a19dce`, against the unchanged training modules.
+It is unrelated to inertia; do not weaken its assertion or change the protected
+trainer to make this feature's checks green. Exclude it explicitly from the
+focused no-training verification, along with the two actual-training demo tests.
+
+## Verified result
+
+```sh
+.venv/bin/python -m pytest tests/test_vit_inertial.py tests/test_vit_graph.py \
+  tests/test_inference_order.py tests/test_vit_classification_demo.py \
+  -k 'not quick_synthetic_pc_and_backprop_write_outputs and not analyze_vit_results_from_demo_outputs and not backprop_forward_clamps_dropout_masks' -q
+```
+
+Result: 83 passed, 3 deselected. The earlier run including the known backprop
+mask test produced 83 passed and that one failure; its assertion is unchanged.
+Black passes on the four Python files; Ruff passes on the new solver and tests.
+No training, dataset downloads, dependency changes, stash restoration, or remote
+pushes were performed. This verifies implementation behavior, not a trained ViT
+accuracy improvement.
