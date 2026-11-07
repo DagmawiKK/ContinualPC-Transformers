@@ -23,6 +23,12 @@ def compute_local_weight_gradients(
     Returns:
         GraphParams containing gradients for the parameters
     """
+    if getattr(
+        type(structure.config["inference"]), "requires_auxiliary_learning_state", False
+    ):
+        raise ValueError(
+            "This solver requires auxiliary error state; use infer_and_compute_gradients"
+        )
     gradients = {}
 
     for node_name, node in structure.nodes.items():

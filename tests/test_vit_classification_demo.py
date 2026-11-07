@@ -83,6 +83,53 @@ def test_dataset_specs_patch_divides_image(demo):
         assert w % p == 0, name
 
 
+def test_local_alm_demo_writes_solver_configuration(demo, tmp_path):
+    solver = "local_alm"
+    result = demo.main(
+        [
+            "--mode",
+            "pc",
+            "--solver",
+            solver,
+            "--disable_mupc",
+            "--quick",
+            "--synthetic",
+            "--dataset",
+            "mnist",
+            "--depth",
+            "1",
+            "--embed_dim",
+            "8",
+            "--num_heads",
+            "2",
+            "--mlp_dim",
+            "16",
+            "--batch_size",
+            "2",
+            "--dropout_rate",
+            "0",
+            "--infer_steps",
+            "2",
+            "--eta_infer",
+            ".01",
+            "--output-dir",
+            str(tmp_path),
+        ]
+    )
+    assert result == 0
+    import pickle
+
+    with (tmp_path / "checkpoints" / f"ckpt_pc_{solver}_mnist_seed0.pkl").open(
+        "rb"
+    ) as f:
+        config = pickle.load(f)["config"]
+    assert config["solver"] == solver
+    assert config["inference_config"]["dual_rate"] == 0.5
+    assert config["inference_config"]["learning_average"] == 0.5
+    assert config["inference_config"]["normalization"] == "rms"
+    assert config["use_mupc"] is False
+
+
 def _tiny_structure(demo, dropout_rate=0.0):
     return create_vit_classifier(
         image_shape=(8, 8, 1),

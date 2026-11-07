@@ -13,7 +13,7 @@ Architecture::
       → ClassTokenReadout
       → Linear head (Softmax + CE)
 
-Inference uses ``InferenceSGDNormClip`` (mixed Gaussian+CE energy).
+Default inference uses ``InferenceSGDNormClip`` (mixed Gaussian+CE energy).
 Dropout masks are graph inputs injected by ``DropoutAwareLoader``.
 
 Usage::
@@ -29,6 +29,11 @@ Usage::
 
     # CPU / CI smoke (no dataset download)
     PYTHONPATH=. python examples/vit_classification_demo.py --quick --synthetic
+
+    # Experimental neighbor-local accumulated errors and averaged local learning
+    PYTHONPATH=. python examples/vit_classification_demo.py --mode pc --dataset mnist \
+        --solver local_alm --disable_mupc --eta_infer 0.1 --infer_steps 120 \
+        --output_precision 0.1 --dropout_rate 0
 
     # Multi-seed sweep
     for s in 0 1 2; do
@@ -65,6 +70,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from fabricpc.core.inference import InferenceSGDNormClip, run_inference
+from fabricpc.core.inference_alm import InferenceLocalALM
 from fabricpc.core.types import GraphParams, GraphStructure
 from fabricpc.graph_initialization import initialize_params
 from fabricpc.graph_initialization.state_initializer import initialize_graph_state
@@ -90,6 +96,7 @@ _MNIST_NPZ_URL = "https://storage.googleapis.com/tensorflow/tf-keras-datasets/mn
 _CIFAR10_URL = "https://www.cs.toronto.edu/~kriz/cifar-10-python.tar.gz"
 
 # Data
+
 
 def _one_hot(labels: np.ndarray, num_classes: int) -> np.ndarray:
     idx = np.asarray(labels).reshape(-1).astype(np.int64)
@@ -440,6 +447,7 @@ def load_dataset(
 
 # Evaluation
 
+
 def evaluate_pcn_classification(
     params: GraphParams,
     structure: GraphStructure,
@@ -565,6 +573,7 @@ def jsonable(obj: Any) -> Any:
 
 # CLI
 
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="PC-ViT vs backprop on MNIST / CIFAR-10"
@@ -610,9 +619,18 @@ def parse_args(argv=None):
         "--eta_infer",
         type=float,
         default=1e-3,
-        help="PC inference step size (sanity tests: ~1e-3, not 0.02)",
+        help="PC inference step size (spc: ~1e-3; local_alm: 0.1 tested on MNIST)",
     )
     parser.add_argument("--infer_steps", type=int, default=20)
+    parser.add_argument(
+        "--solver",
+        choices=("spc", "local_alm"),
+        default="spc",
+        help="Experimental solvers require --disable_mupc; local_alm changes the PC objective",
+    )
+    parser.add_argument("--dual_rate", type=float, default=0.5)
+    parser.add_argument("--alm_penalty", type=float, default=1.0)
+    parser.add_argument("--alm_learning_average", type=float, default=0.5)
     parser.add_argument("--dropout_rate", type=float, default=0.1)
     parser.add_argument(
         "--augment",
@@ -637,9 +655,8 @@ def parse_args(argv=None):
     parser.add_argument(
         "--disable_mupc",
         action="store_true",
-        help="Turn off muPC variance scaling (scaling=None). The ViT already "
-        "has LayerNorms; muPC can crush the residual stream and starve the "
-        "top-down error at depth.",
+        help="Turn off muPC variance scaling (scaling=None). Required for the "
+        "experimental solvers that differentiate their stated local objective.",
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
@@ -677,6 +694,11 @@ def parse_args(argv=None):
 def main(argv=None) -> int:
     args = parse_args(argv)
     use_pc = args.mode == "pc"
+    if args.solver != "spc":
+        if not use_pc:
+            raise ValueError("Experimental inference solvers require --mode pc")
+        if not args.disable_mupc:
+            raise ValueError("Experimental inference solvers require --disable_mupc")
     spec = DATASET_SPECS[args.dataset]
     patch_size = int(
         args.patch_size if args.patch_size is not None else spec["patch_size"]
@@ -734,12 +756,21 @@ def main(argv=None) -> int:
             f"batch_size={args.batch_size}"
         )
 
-    inference = InferenceSGDNormClip(
-        eta_infer=args.eta_infer,
-        infer_steps=args.infer_steps,
-        max_norm=args.max_norm,
-        latent_decay=0.0,
-    )
+    if args.solver == "spc":
+        inference = InferenceSGDNormClip(
+            eta_infer=args.eta_infer,
+            infer_steps=args.infer_steps,
+            max_norm=args.max_norm,
+            latent_decay=0.0,
+        )
+    elif args.solver == "local_alm":
+        inference = InferenceLocalALM(
+            eta_infer=args.eta_infer,
+            infer_steps=args.infer_steps,
+            dual_rate=args.dual_rate,
+            penalty=args.alm_penalty,
+            learning_average=args.alm_learning_average,
+        )
     structure = create_vit_classifier(
         image_shape=spec["image_shape"],
         patch_size=patch_size,
@@ -890,8 +921,12 @@ def main(argv=None) -> int:
         directory.mkdir(parents=True, exist_ok=True)
 
     tag = f"{args.mode}_{args.dataset}_seed{args.seed}"
+    if use_pc and args.solver != "spc":
+        tag = f"pc_{args.solver}_{args.dataset}_seed{args.seed}"
     config_record = {
         "mode": args.mode,
+        "solver": args.solver if use_pc else None,
+        "inference_config": dict(inference.config) if use_pc else None,
         "dataset": args.dataset,
         "depth": args.depth,
         "embed_dim": args.embed_dim,

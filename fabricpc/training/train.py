@@ -16,7 +16,6 @@ from tqdm.auto import tqdm as _tqdm_cls
 
 from fabricpc.core.types import GraphParams, GraphState, GraphStructure
 from fabricpc.core.inference import run_inference
-from fabricpc.core.learning import compute_local_weight_gradients
 from fabricpc.graph_initialization.state_initializer import initialize_graph_state
 
 # ── pmap utilities ──────────────────────────────────────────────────
@@ -148,8 +147,11 @@ def get_graph_param_gradient(
         params=params,
     )
 
-    # Run inference to convergence
-    final_state = run_inference(params, init_state, clamps, structure)
+    # Keep solver-specific local error populations available during learning.
+    inference = structure.config["inference"]
+    grads, final_state = type(inference).infer_and_compute_gradients(
+        params, init_state, clamps, structure
+    )
 
     # Compute energy (ignore terminal input nodes), normalized per sample
     energy = sum(
@@ -160,9 +162,6 @@ def get_graph_param_gradient(
         ]
     )
     energy = energy / batch_size
-
-    # Compute LOCAL gradients for each node
-    grads = compute_local_weight_gradients(params, final_state, structure)
 
     return grads, energy, final_state
 

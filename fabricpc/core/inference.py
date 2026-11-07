@@ -269,6 +269,22 @@ class InferenceBase(ABC):
         final_state = jax.lax.fori_loop(0, infer_steps, body_fn, initial_state)
         return final_state
 
+    @staticmethod
+    def infer_and_compute_gradients(params, initial_state, clamps, structure):
+        """Infer states, then compute local weight gradients.
+
+        Solvers with auxiliary error populations override this method to keep
+        those populations available to their local learning rule. Ordinary PC
+        retains its existing state inference and local energy gradients.
+        """
+        from fabricpc.core.learning import compute_local_weight_gradients
+
+        final_state = run_inference(params, initial_state, clamps, structure)
+        return (
+            compute_local_weight_gradients(params, final_state, structure),
+            final_state,
+        )
+
 
 # =============================================================================
 # Built-in Inference Algorithms
