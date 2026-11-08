@@ -35,6 +35,11 @@ Usage::
         --solver local_alm --disable_mupc --eta_infer 0.1 --infer_steps 120 \
         --output_precision 0.1 --dropout_rate 0
 
+    # Experimental row-bound PC-ALM on CIFAR-10 (long-run stability unverified)
+    PYTHONPATH=. python examples/vit_classification_demo.py --mode pc --dataset cifar10 \
+        --solver row_bound --disable_mupc --eta_infer 0.1 --infer_steps 120 \
+        --output_precision 0.1 --dropout_rate 0
+
     # Multi-seed sweep
     for s in 0 1 2; do
       PYTHONPATH=. python examples/vit_classification_demo.py --mode pc --seed $s
@@ -632,7 +637,7 @@ def parse_args(argv=None):
     parser.add_argument("--infer_steps", type=int, default=20)
     parser.add_argument(
         "--solver",
-        choices=("spc", "local_alm"),
+        choices=("spc", "local_alm", "row_bound"),
         default="spc",
         help="Experimental solvers require --disable_mupc; local_alm changes the PC objective",
     )
@@ -717,6 +722,8 @@ def main(argv=None) -> int:
             raise ValueError("Experimental inference solvers require --mode pc")
         if not args.disable_mupc:
             raise ValueError("Experimental inference solvers require --disable_mupc")
+    if args.solver == "row_bound" and args.gaussian_precision != 1.0:
+        raise ValueError("row_bound currently requires --gaussian_precision 1")
     spec = DATASET_SPECS[args.dataset]
     patch_size = int(
         args.patch_size if args.patch_size is not None else spec["patch_size"]
@@ -783,6 +790,18 @@ def main(argv=None) -> int:
         )
     elif args.solver == "local_alm":
         inference = InferenceLocalALM(
+            eta_infer=args.eta_infer,
+            infer_steps=args.infer_steps,
+            dual_rate=args.dual_rate,
+            penalty=args.alm_penalty,
+            learning_average=args.alm_learning_average,
+        )
+    elif args.solver == "row_bound":
+        from scripts.experiment_directional_alm import InferenceDirectionalExperiment
+
+        inference = InferenceDirectionalExperiment(
+            metric="row",
+            degree_scaling=True,
             eta_infer=args.eta_infer,
             infer_steps=args.infer_steps,
             dual_rate=args.dual_rate,

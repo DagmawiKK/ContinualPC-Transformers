@@ -19,10 +19,33 @@ import optax
 from fabricpc.core.inference_alm import InferenceLocalALM
 from fabricpc.nodes.vit import create_vit_classifier
 from fabricpc.training.train import get_graph_param_gradient
+from fabricpc.training.train_backprop import compute_forward_pass
 
 
 def finite(tree):
     return all(np.isfinite(np.asarray(a)).all() for a in jax.tree.leaves(tree))
+
+
+def alignment(gradient, reference):
+    """Host-only diagnostic; no value is fed back to inference or learning."""
+
+    def flat(tree):
+        return np.concatenate(
+            [np.asarray(a, dtype=np.float64).ravel() for a in jax.tree.leaves(tree)]
+        )
+
+    a, b = flat(gradient), flat(reference)
+    na, nb = np.linalg.norm(a), np.linalg.norm(b)
+    return {
+        "norm_ratio": (
+            float(na / nb) if np.isfinite(na) and np.isfinite(nb) and nb > 0 else None
+        ),
+        "cosine": (
+            float(np.dot(a, b) / (na * nb))
+            if np.isfinite(na) and np.isfinite(nb) and na > 0 and nb > 0
+            else None
+        ),
+    }
 
 
 def main():
@@ -30,10 +53,18 @@ def main():
     ap.add_argument("checkpoint", type=Path)
     ap.add_argument("--eta-infer", nargs="+", type=float)
     ap.add_argument("--infer-steps", type=int)
+    ap.add_argument(
+        "--compare-bp",
+        action="store_true",
+        help="Measure offline gradient agreement; never use BP for PC updates",
+    )
     args = ap.parse_args()
     with args.checkpoint.open("rb") as f:
         saved = pickle.load(f)
     cfg = saved["config"]
+    solver = cfg.get("solver", "local_alm")
+    if solver not in ("local_alm", "row_bound"):
+        ap.error(f"Unsupported solver for ALM replay: {solver!r}")
     if saved.get("state") != "before_rejected_batch":
         ap.error(
             "Expected a failure snapshot containing the original batch and pre-update state"
@@ -58,6 +89,7 @@ def main():
         json.dumps(
             {
                 "checkpoint": str(args.checkpoint),
+                "solver": solver,
                 "epoch": saved["epoch"],
                 "batch_index": saved["batch_index"],
                 "replicas": replicas,
@@ -67,10 +99,19 @@ def main():
         ),
         flush=True,
     )
+    bp = None
     for eta in args.eta_infer or [cfg["inference_config"]["eta_infer"]]:
         solver_cfg = {**cfg["inference_config"], "eta_infer": eta}
         if args.infer_steps is not None:
             solver_cfg["infer_steps"] = args.infer_steps
+        if solver == "row_bound":
+            from scripts.experiment_directional_alm import (
+                InferenceDirectionalExperiment,
+            )
+
+            inference = InferenceDirectionalExperiment(**solver_cfg)
+        else:
+            inference = InferenceLocalALM(**solver_cfg)
         graph = create_vit_classifier(
             image_shape=tuple(cfg["image_shape"]),
             patch_size=cfg["patch_size"],
@@ -79,7 +120,7 @@ def main():
             embed_dim=cfg["embed_dim"],
             num_heads=cfg["num_heads"],
             mlp_dim=cfg["mlp_dim"],
-            inference=InferenceLocalALM(**solver_cfg),
+            inference=inference,
             dropout_rate=cfg["dropout_rate"],
             ln_eps=cfg["ln_eps"],
             gaussian_precision=cfg["gaussian_precision"],
@@ -111,6 +152,32 @@ def main():
                 }
             )
         g = jax.tree.map(lambda *a: sum(a) / replicas, *gradients)
+        diagnostic = {}
+        if args.compare_bp:
+            if bp is None:
+
+                def loss(q):
+                    inputs = {k: v for k, v in batch.items() if k != "y"}
+                    predictions = compute_forward_pass(
+                        q, graph, inputs, jnp.asarray(keys[0])
+                    )
+                    probabilities = predictions.nodes[graph.task_map["y"]].z_mu
+                    return (
+                        -cfg["output_precision"]
+                        * jnp.sum(
+                            batch["y"] * jnp.log(jnp.clip(probabilities, 1e-7, 1.0))
+                        )
+                        / replicas
+                    )
+
+                bp = jax.block_until_ready(jax.jit(jax.grad(loss))(p))
+            diagnostic["bp_diagnostic"] = {
+                "reference_finite": finite(bp),
+                "all_parameters": alignment(g, bp),
+                "patch_embed": alignment(
+                    g.nodes["patch_embed"], bp.nodes["patch_embed"]
+                ),
+            }
         update, os = optimizer.update(
             g, jax.tree.map(jnp.asarray, saved["optimizer_state"]), p
         )
@@ -119,10 +186,12 @@ def main():
             json.dumps(
                 {
                     "eta_infer": eta,
+                    "solver": solver,
                     "infer_steps": solver_cfg["infer_steps"],
                     "replicas": reports,
                     "candidate_params_finite": finite(candidate),
                     "candidate_optimizer_finite": finite(os),
+                    **diagnostic,
                 }
             ),
             flush=True,
