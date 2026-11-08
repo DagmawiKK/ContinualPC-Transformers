@@ -169,6 +169,22 @@ def get_graph_param_gradient(
 # ── training steps ──────────────────────────────────────────────────
 
 
+def _checked_energy(energy, grads, params, opt_state, structure):
+    """Diagnostic sentinel for auxiliary solvers; never rescale local updates.
+
+    The host trainer aborts the experiment on failure and retains its previous
+    state. This is an experiment monitor, not a nonlocal learning rule.
+    """
+    if not getattr(
+        type(structure.config["inference"]), "requires_auxiliary_learning_state", False
+    ):
+        return energy
+    finite = jnp.isfinite(energy)
+    for leaf in jax.tree.leaves((grads, params, opt_state)):
+        finite = finite & jnp.all(jnp.isfinite(leaf))
+    return jnp.where(finite, energy, jnp.nan)
+
+
 def train_step(
     params: GraphParams,
     opt_state: optax.OptState,
@@ -203,6 +219,7 @@ def train_step(
     # Update parameters using optimizer
     updates, opt_state = optimizer.update(grads, opt_state, params)
     params = cast(GraphParams, optax.apply_updates(params, updates))
+    energy = _checked_energy(energy, grads, params, opt_state, structure)
 
     return params, opt_state, energy, final_state
 
@@ -242,6 +259,7 @@ def train_step_pmap(
     # Update parameters (each device now has same gradients)
     updates, opt_state = optimizer.update(grads, opt_state, params)
     params = cast(GraphParams, optax.apply_updates(params, updates))
+    energy = _checked_energy(energy, grads, params, opt_state, structure)
 
     return params, opt_state, energy, final_state
 
@@ -419,16 +437,49 @@ def train_pcn(
                     progress.update(1)
                     continue
 
-                params, opt_state, energies, _ = step_fn(
+                next_params, next_opt_state, energies, _ = step_fn(
                     params, opt_state, batch_sharded, batch_key
                 )
                 energy = unshard_energies(energies)
             else:
                 batch_key = batch_keys[batch_idx]
-                params, opt_state, energy, _ = step_fn(
+                next_params, next_opt_state, energy, _ = step_fn(
                     params, opt_state, batch, batch_key
                 )
                 energy = float(energy)
+
+            limit = config.get("max_abs_batch_energy")
+            if not math.isfinite(energy) or (limit is not None and abs(energy) > limit):
+                progress.close()
+                callback = config.get("nonfinite_callback")
+                if callback is not None:
+                    old_params = (
+                        jax.tree.map(lambda x: x[0], params) if use_pmap else params
+                    )
+                    old_opt_state = (
+                        jax.tree.map(lambda x: x[0], opt_state)
+                        if use_pmap
+                        else opt_state
+                    )
+                    callback(
+                        epoch_idx,
+                        batch_idx,
+                        old_params,
+                        old_opt_state,
+                        batch,
+                        batch_key,
+                        structure,
+                    )
+                reason = (
+                    "nonfinite update/inference"
+                    if not math.isfinite(energy)
+                    else f"batch energy exceeded {limit}"
+                )
+                raise FloatingPointError(
+                    f"PC training stopped at epoch {epoch_idx + 1}, batch {batch_idx + 1}: {reason}; "
+                    "the candidate parameters and optimizer state were not accepted"
+                )
+            params, opt_state = next_params, next_opt_state
 
             if iter_callback is not None:
                 batch_energies.append(iter_callback(epoch_idx, batch_idx, energy))

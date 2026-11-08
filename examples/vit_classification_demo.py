@@ -571,6 +571,14 @@ def jsonable(obj: Any) -> Any:
     return str(obj)
 
 
+def save_checkpoint_atomic(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    with temporary.open("wb") as handle:
+        pickle.dump(payload, handle)
+    temporary.replace(path)
+
+
 # CLI
 
 
@@ -631,6 +639,12 @@ def parse_args(argv=None):
     parser.add_argument("--dual_rate", type=float, default=0.5)
     parser.add_argument("--alm_penalty", type=float, default=1.0)
     parser.add_argument("--alm_learning_average", type=float, default=0.5)
+    parser.add_argument(
+        "--max_abs_batch_energy",
+        type=float,
+        default=None,
+        help="Optional diagnostic abort threshold; saves the preceding model and batch",
+    )
     parser.add_argument("--dropout_rate", type=float, default=0.1)
     parser.add_argument(
         "--augment",
@@ -693,6 +707,10 @@ def parse_args(argv=None):
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    if args.max_abs_batch_energy is not None and (
+        not np.isfinite(args.max_abs_batch_energy) or args.max_abs_batch_energy <= 0
+    ):
+        raise ValueError("max_abs_batch_energy must be finite and positive")
     use_pc = args.mode == "pc"
     if args.solver != "spc":
         if not use_pc:
@@ -824,6 +842,72 @@ def main(argv=None) -> int:
     optimizer = optax.adamw(schedule, weight_decay=args.weight_decay)
     train_config = {"num_epochs": args.epochs, "loss_type": "cross_entropy"}
 
+    output_dir = Path(args.output_dir)
+    if not output_dir.is_absolute():
+        output_dir = _REPO_ROOT / output_dir
+    metrics_dir = output_dir / "metrics"
+    ckpt_dir = output_dir / "checkpoints"
+    plot_dir = output_dir / "plots"
+    for directory in (metrics_dir, ckpt_dir, plot_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    tag = f"{args.mode}_{args.dataset}_seed{args.seed}"
+    if use_pc and args.solver != "spc":
+        tag = f"pc_{args.solver}_{args.dataset}_seed{args.seed}"
+    config_record = {
+        "mode": args.mode,
+        "solver": args.solver if use_pc else None,
+        "inference_config": dict(inference.config) if use_pc else None,
+        "dataset": args.dataset,
+        "depth": args.depth,
+        "embed_dim": args.embed_dim,
+        "num_heads": args.num_heads,
+        "mlp_dim": args.mlp_dim,
+        "epochs": args.epochs,
+        "batch_size": args.batch_size,
+        "lr": args.lr,
+        "eta_infer": args.eta_infer,
+        "infer_steps": args.infer_steps,
+        "dropout_rate": args.dropout_rate,
+        "augment": bool(args.augment),
+        "warmup_frac": args.warmup_frac,
+        "gaussian_precision": args.gaussian_precision,
+        "output_precision": args.output_precision,
+        "use_mupc": not args.disable_mupc,
+        "max_norm": args.max_norm,
+        "patch_size": patch_size,
+        "ln_eps": args.ln_eps,
+        "image_shape": list(spec["image_shape"]),
+        "weight_decay": args.weight_decay,
+        "n_devices": n_devices,
+        "synthetic": bool(args.synthetic),
+        "quick": bool(args.quick),
+        "max_abs_batch_energy": args.max_abs_batch_energy,
+        "steps_per_epoch": steps_per_epoch,
+        "total_steps": total_steps,
+    }
+
+    def save_failure(epoch_idx, batch_idx, last_params, last_os, batch, key, graph):
+        path = ckpt_dir / f"failure_{tag}.pkl"
+        save_checkpoint_atomic(
+            path,
+            {
+                "params": jax.device_get(last_params),
+                "optimizer_state": jax.device_get(last_os),
+                "batch": jax.device_get(batch),
+                "rng_key": jax.device_get(key),
+                "epoch": epoch_idx + 1,
+                "batch_index": batch_idx + 1,
+                "config": config_record,
+                "state": "before_rejected_batch",
+            },
+        )
+        print(f"Saved last finite state and offending batch to {path}", flush=True)
+
+    if use_pc:
+        train_config["nonfinite_callback"] = save_failure
+        train_config["max_abs_batch_energy"] = args.max_abs_batch_energy
+
     train_energy_hist: list = []
     train_loss_hist: list = []
     test_acc_hist: list = []
@@ -843,6 +927,16 @@ def main(argv=None) -> int:
     def epoch_callback(epoch_idx, cb_params, cb_structure, cb_config, cb_rng):
         avg = float(sum(batch_values) / len(batch_values)) if batch_values else 0.0
         batch_values.clear()
+        # Save before evaluation too: an evaluation failure must not lose an epoch.
+        epoch_path = ckpt_dir / f"ckpt_{tag}_epoch{epoch_idx + 1:03d}.pkl"
+        payload = {
+            "params": jax.device_get(cb_params),
+            "config": config_record,
+            "epoch": epoch_idx + 1,
+            "optimizer_state_included": False,
+        }
+        save_checkpoint_atomic(epoch_path, payload)
+        save_checkpoint_atomic(ckpt_dir / f"ckpt_{tag}_last.pkl", payload)
         if use_pc:
             train_energy_hist.append(avg)
         else:
@@ -910,48 +1004,6 @@ def main(argv=None) -> int:
             )["accuracy"]
         )
     print(f"Test accuracy: {final_acc * 100:.2f}%")
-
-    output_dir = Path(args.output_dir)
-    if not output_dir.is_absolute():
-        output_dir = _REPO_ROOT / output_dir
-    metrics_dir = output_dir / "metrics"
-    ckpt_dir = output_dir / "checkpoints"
-    plot_dir = output_dir / "plots"
-    for directory in (metrics_dir, ckpt_dir, plot_dir):
-        directory.mkdir(parents=True, exist_ok=True)
-
-    tag = f"{args.mode}_{args.dataset}_seed{args.seed}"
-    if use_pc and args.solver != "spc":
-        tag = f"pc_{args.solver}_{args.dataset}_seed{args.seed}"
-    config_record = {
-        "mode": args.mode,
-        "solver": args.solver if use_pc else None,
-        "inference_config": dict(inference.config) if use_pc else None,
-        "dataset": args.dataset,
-        "depth": args.depth,
-        "embed_dim": args.embed_dim,
-        "num_heads": args.num_heads,
-        "mlp_dim": args.mlp_dim,
-        "epochs": args.epochs,
-        "batch_size": args.batch_size,
-        "lr": args.lr,
-        "eta_infer": args.eta_infer,
-        "infer_steps": args.infer_steps,
-        "dropout_rate": args.dropout_rate,
-        "augment": bool(args.augment),
-        "warmup_frac": args.warmup_frac,
-        "gaussian_precision": args.gaussian_precision,
-        "output_precision": args.output_precision,
-        "use_mupc": not args.disable_mupc,
-        "max_norm": args.max_norm,
-        "patch_size": patch_size,
-        "ln_eps": args.ln_eps,
-        "image_shape": list(spec["image_shape"]),
-        "weight_decay": args.weight_decay,
-        "n_devices": n_devices,
-        "synthetic": bool(args.synthetic),
-        "quick": bool(args.quick),
-    }
 
     ckpt_file = ckpt_dir / f"ckpt_{tag}.pkl"
     with open(ckpt_file, "wb") as handle:
