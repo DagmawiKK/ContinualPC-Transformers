@@ -38,6 +38,7 @@ from fabricpc.training.train import (
     shard_batch,
 )
 
+
 def validate_feedforward_init(structure: GraphStructure):
     """
     Validate that the graph state initializer is feedforward type.
@@ -81,8 +82,14 @@ def compute_forward_pass(
 
     # Clamp ONLY input node (not output!) - key difference from PC
     clamps = {}
-    if "x" in structure.task_map:
-        clamps[structure.task_map["x"]] = batch["x"]
+    for task_name, value in batch.items():
+        if task_name == "y" or task_name not in structure.task_map:
+            continue
+        node_name = structure.task_map[task_name]
+        if structure.nodes[node_name].node_info.in_degree == 0:
+            # External conditions such as dropout masks are inputs too.
+            # Supervised labels remain targets, never feedforward inputs.
+            clamps[node_name] = value
 
     # Single forward pass via initialize_state with feedforward init
     state = initialize_graph_state(
@@ -263,7 +270,6 @@ def train_backprop(
     return params, iter_results, epoch_results
 
 
-
 def compute_loss_autoregressive(
     params: GraphParams,
     structure: GraphStructure,
@@ -396,6 +402,7 @@ def create_pmap_train_step_backprop_autoregressive(
     use_causal_mask: bool = True,
 ):
     """Create a pmap'd backprop training step with static args in closure."""
+
     def step_fn(params, opt_state, batch, rng_key):
         return train_step_backprop_autoregressive_pmap(
             params, opt_state, batch, structure, optimizer, rng_key, use_causal_mask
@@ -491,9 +498,9 @@ def train_backprop_autoregressive(
                 if n_devices > 1
                 else epoch_rng_key[None, :]
             )
-            batch_keys = jax.vmap(
-                lambda key: jax.random.split(key, max_batches)
-            )(device_keys)
+            batch_keys = jax.vmap(lambda key: jax.random.split(key, max_batches))(
+                device_keys
+            )
         else:
             batch_keys = jax.random.split(epoch_rng_key, max_batches)
 
@@ -698,6 +705,7 @@ def create_pmap_eval_step_backprop_autoregressive(
     use_causal_mask: bool,
 ):
     """Create a pmap'd backprop evaluation step with static args in closure."""
+
     def step_fn(params, batch, rng_key):
         return compute_loss_autoregressive(
             params, structure, batch, rng_key, use_causal_mask, training=False
@@ -716,7 +724,6 @@ def evaluate_backprop_autoregressive(
     pmap_single_device: bool = False,
     force_single_device: bool = False,
 ) -> Dict[str, float]:
-
     """
     Evaluate backprop-trained autoregressive model on test data.
 
@@ -757,9 +764,9 @@ def evaluate_backprop_autoregressive(
             if n_devices > 1
             else epoch_key[None, :]
         )
-        batch_keys = jax.vmap(
-            lambda key: jax.random.split(key, num_batches_total)
-        )(device_keys)
+        batch_keys = jax.vmap(lambda key: jax.random.split(key, num_batches_total))(
+            device_keys
+        )
     else:
         batch_keys = jax.random.split(rng_key, num_batches_total)
 
@@ -801,7 +808,10 @@ def evaluate_backprop_autoregressive(
             if pad_size:
                 batch = {
                     key: jnp.concatenate(
-                        [value, jnp.zeros((pad_size,) + value.shape[1:], dtype=value.dtype)]
+                        [
+                            value,
+                            jnp.zeros((pad_size,) + value.shape[1:], dtype=value.dtype),
+                        ]
                     )
                     for key, value in batch.items()
                 }

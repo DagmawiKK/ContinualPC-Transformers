@@ -30,14 +30,9 @@ Usage::
     # CPU / CI smoke (no dataset download)
     PYTHONPATH=. python examples/vit_classification_demo.py --quick --synthetic
 
-    # Experimental neighbor-local accumulated errors and averaged local learning
+    # PC-ALM: live nonlinear inference with local duals and averaged learning
     PYTHONPATH=. python examples/vit_classification_demo.py --mode pc --dataset mnist \
         --solver local_alm --disable_mupc --eta_infer 0.1 --infer_steps 120 \
-        --output_precision 0.1 --dropout_rate 0
-
-    # Experimental row-bound PC-ALM on CIFAR-10 (long-run stability unverified)
-    PYTHONPATH=. python examples/vit_classification_demo.py --mode pc --dataset cifar10 \
-        --solver row_bound --disable_mupc --eta_infer 0.1 --infer_steps 120 \
         --output_precision 0.1 --dropout_rate 0
 
     # Multi-seed sweep
@@ -632,14 +627,14 @@ def parse_args(argv=None):
         "--eta_infer",
         type=float,
         default=1e-3,
-        help="PC inference step size (spc: ~1e-3; local_alm: 0.1 tested on MNIST)",
+        help="Latent step size (spc: 1e-3; local_alm: 0.1 in the tested ViT recipe)",
     )
     parser.add_argument("--infer_steps", type=int, default=20)
     parser.add_argument(
         "--solver",
-        choices=("spc", "local_alm", "row_bound"),
+        choices=("spc", "local_alm"),
         default="spc",
-        help="Experimental solvers require --disable_mupc; local_alm changes the PC objective",
+        help="Standard PC or local PC-ALM. PC-ALM requires --disable_mupc.",
     )
     parser.add_argument("--dual_rate", type=float, default=0.5)
     parser.add_argument("--alm_penalty", type=float, default=1.0)
@@ -667,15 +662,13 @@ def parse_args(argv=None):
         "--output_precision",
         type=float,
         default=1.0,
-        help="Multiplier on the classifier-head CE energy. Raise it (e.g. 5, "
-        "10, 20) to amplify the discriminative signal vs. internal Gaussian "
-        "layer-energies.",
+        help="Classifier CE multiplier; the tested PC-ALM recipe uses 0.1.",
     )
     parser.add_argument(
         "--disable_mupc",
         action="store_true",
-        help="Turn off muPC variance scaling (scaling=None). Required for the "
-        "experimental solvers that differentiate their stated local objective.",
+        help="Turn off muPC variance scaling. Required for local_alm so its "
+        "local derivatives match the stated augmented energy.",
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
@@ -719,11 +712,9 @@ def main(argv=None) -> int:
     use_pc = args.mode == "pc"
     if args.solver != "spc":
         if not use_pc:
-            raise ValueError("Experimental inference solvers require --mode pc")
+            raise ValueError("PC-ALM requires --mode pc")
         if not args.disable_mupc:
-            raise ValueError("Experimental inference solvers require --disable_mupc")
-    if args.solver == "row_bound" and args.gaussian_precision != 1.0:
-        raise ValueError("row_bound currently requires --gaussian_precision 1")
+            raise ValueError("PC-ALM requires --disable_mupc")
     spec = DATASET_SPECS[args.dataset]
     patch_size = int(
         args.patch_size if args.patch_size is not None else spec["patch_size"]
@@ -788,20 +779,8 @@ def main(argv=None) -> int:
             max_norm=args.max_norm,
             latent_decay=0.0,
         )
-    elif args.solver == "local_alm":
+    else:
         inference = InferenceLocalALM(
-            eta_infer=args.eta_infer,
-            infer_steps=args.infer_steps,
-            dual_rate=args.dual_rate,
-            penalty=args.alm_penalty,
-            learning_average=args.alm_learning_average,
-        )
-    elif args.solver == "row_bound":
-        from scripts.experiment_directional_alm import InferenceDirectionalExperiment
-
-        inference = InferenceDirectionalExperiment(
-            metric="row",
-            degree_scaling=True,
             eta_infer=args.eta_infer,
             infer_steps=args.infer_steps,
             dual_rate=args.dual_rate,

@@ -1,22 +1,23 @@
-"""Neighbor-local primal-dual predictive coding with local coordinate scales.
+"""Factor-local PC-ALM inference and parameter learning.
 
-PC-ALM integrates a prediction residual into an auxiliary local error state
-(Seely & Gould, 2026, https://arxiv.org/abs/2605.31022).
-This implementation optionally normalizes EACH constraint and its primal and
-dual dynamics in consistent units. A token's scale is computed from its own
-feedforward activity, held fixed during one solve and its weight update.
-Predictions and Jacobians remain live and nonlinear throughout inference.
+For each free Gaussian hidden factor, define
+    r_i = (z_i - f_i(z_parents; theta_i)) / s_i
+    L_i = (rho * precision_i / 2) * ||r_i||^2 + u_i.T @ r_i
 
-For r_i=(z_i-f_i)/s_i and local dual u_i, a factor contributes
-    L_i = .5*rho*pi_i*||r_i||^2 + u_i.T*r_i.
-The dynamics are z_i -= eta*s_i^2*dL/dz_i, u_i += alpha*r_i.
-Learning uses -(df_i/dtheta_i).T*(rho*pi_i*r_i+u_i)/s_i.
-Only the boundary factor uses the supervised target. No global backward
-pass, unrolled differentiation, frozen Jacobian, or global solve is used.
+Each iteration computes neighbor-local derivatives, takes the primal step
+z_i -= eta * s_i^2 * dL/dz_i, then integrates u_i += dual_rate * r_i.
+The last iteration omits the dual step: learning uses the dual population
+that drove that primal step. Optional averaging collects local parameter
+gradients after primal steps and before dual steps.
 
-This is a PC-ALM extension, not the unchanged classical PC energy. At a
-feasible stationary point its feedforward credit is independent of s_i.
-Finite-time nonlinear convergence is an experimental question.
+Scales are local RMS activities from initialization, held fixed during one
+solve. Predictions and Jacobians always use current parent beliefs. Only
+supervised boundary factors receive labels. Parameter derivatives treat
+beliefs, duals and scales as constants; inference is never unrolled for
+learning.
+
+This is the existing normalized PC-ALM variant, not unchanged classical PC.
+Seely & Gould (2026): https://arxiv.org/abs/2605.31022
 """
 
 import math
@@ -27,21 +28,14 @@ import jax.numpy as jnp
 
 from fabricpc.core.energy import GaussianEnergy
 from fabricpc.core.inference import InferenceBase, gather_inputs
-from fabricpc.core.types import GraphParams, NodeParams
+from fabricpc.core.types import GraphParams, GraphState, GraphStructure, NodeParams
 
 
-def _factor(
-    params,
-    inputs,
-    node_state,
-    info,
-    dual=None,
-    scale=None,
-    penalty=1.0,
-    free_output=False,
-):
+def _factor_energy(params, inputs, node_state, info, dual, scale, penalty, free_output):
+    """Evaluate one live predictor and its local augmented energy."""
     total, projected = info.node_class.forward(params, inputs, node_state, info)
     if free_output:
+        # An unobserved terminal factor must not send a fictitious target.
         projected = projected._replace(
             z_latent=projected.z_mu,
             error=jnp.zeros_like(projected.error),
@@ -59,30 +53,30 @@ def _factor(
     return total, projected
 
 
-def _local_force(params, state, clamps, structure, duals, scales, penalty):
+def _latent_gradients(params, state, clamps, structure, duals, scales, penalty):
+    """Sum self derivatives and messages to immediate parents, one factor at a time."""
     state = InferenceBase.zero_grads(params, state, clamps, structure)
     for name, node in structure.nodes.items():
         info = node.node_info
         if not info.in_degree:
-            ns = state.nodes[name]
+            node_state = state.nodes[name]
             state = state._replace(
                 nodes={
                     **state.nodes,
-                    name: ns._replace(
-                        z_mu=ns.z_latent.astype(ns.z_mu.dtype),
-                        error=jnp.zeros_like(ns.error),
-                        energy=jnp.zeros_like(ns.energy),
+                    name: node_state._replace(
+                        z_mu=node_state.z_latent.astype(node_state.z_mu.dtype),
+                        error=jnp.zeros_like(node_state.error),
+                        energy=jnp.zeros_like(node_state.energy),
                     ),
                 }
             )
             continue
-        inputs = gather_inputs(info, structure, state)
 
-        def local_energy(input_values, z):
-            return _factor(
+        def local_energy(input_values, latent):
+            return _factor_energy(
                 params.nodes[name],
                 input_values,
-                state.nodes[name]._replace(z_latent=z),
+                state.nodes[name]._replace(z_latent=latent),
                 info,
                 duals.get(name),
                 scales.get(name),
@@ -90,33 +84,33 @@ def _local_force(params, state, clamps, structure, duals, scales, penalty):
                 not info.out_degree and name not in clamps,
             )
 
-        (_, ns), (ig, sg) = jax.value_and_grad(
+        (_, projected), (input_grads, self_grad) = jax.value_and_grad(
             local_energy, argnums=(0, 1), has_aux=True
-        )(inputs, state.nodes[name].z_latent)
-        ns = ns._replace(latent_grad=ns.latent_grad + sg)
-        nodes = {**state.nodes, name: ns}
-        for edge, g in ig.items():
+        )(gather_inputs(info, structure, state), state.nodes[name].z_latent)
+        projected = projected._replace(latent_grad=projected.latent_grad + self_grad)
+        nodes = {**state.nodes, name: projected}
+        for edge, gradient in input_grads.items():
             parent = structure.edges[edge].source
             nodes[parent] = nodes[parent]._replace(
-                latent_grad=nodes[parent].latent_grad + g
+                latent_grad=nodes[parent].latent_grad + gradient
             )
         state = state._replace(nodes=nodes)
     return state
 
 
-def _local_weight_gradients(params, state, clamps, structure, duals, scales, penalty):
-    # AD differentiates one factor's parameters; all communicated values are fixed.
+def _parameter_gradients(params, state, clamps, structure, duals, scales, penalty):
+    """Differentiate a factor's own parameters, holding all messages fixed."""
     state, duals, scales = jax.tree.map(jax.lax.stop_gradient, (state, duals, scales))
-    grads = {}
+    gradients = {}
     for name, node in structure.nodes.items():
         info = node.node_info
         if not info.in_degree:
-            grads[name] = NodeParams(weights={}, biases={})
+            gradients[name] = NodeParams(weights={}, biases={})
             continue
         inputs = gather_inputs(info, structure, state)
 
         def local_energy(local_params):
-            return _factor(
+            return _factor_energy(
                 local_params,
                 inputs,
                 state.nodes[name],
@@ -127,41 +121,158 @@ def _local_weight_gradients(params, state, clamps, structure, duals, scales, pen
                 not info.out_degree and name not in clamps,
             )[0]
 
-        grads[name] = jax.grad(local_energy)(params.nodes[name])
-    return GraphParams(nodes=grads)
+        gradients[name] = jax.grad(local_energy)(params.nodes[name])
+    return GraphParams(nodes=gradients)
+
+
+def _initialize_auxiliary(initial_state, clamps, structure, config):
+    """Validate the graph and allocate per-solve local duals and coordinate scales."""
+    for name, node in structure.nodes.items():
+        info = node.node_info
+        if info.scaling_config is not None:
+            raise ValueError("PC-ALM requires muPC disabled")
+        if not info.in_degree and name not in clamps:
+            raise ValueError(f"PC-ALM requires source {name} to be clamped")
+        if (
+            info.in_degree
+            and info.out_degree
+            and name not in clamps
+            and not isinstance(info.energy, GaussianEnergy)
+        ):
+            raise ValueError("PC-ALM supports Gaussian hidden factors")
+    names = tuple(
+        name
+        for name, node in structure.nodes.items()
+        if node.node_info.in_degree and node.node_info.out_degree and name not in clamps
+    )
+    scales, duals = {}, {}
+    for name in names:
+        latent = initial_state.nodes[name].z_latent
+        scale = (
+            jnp.sqrt(jnp.mean(latent * latent, axis=-1, keepdims=True))
+            if config["normalization"] == "rms"
+            else jnp.ones_like(latent[..., :1])
+        )
+        scales[name] = jax.lax.stop_gradient(jnp.maximum(scale, config["min_scale"]))
+        duals[name] = jnp.zeros_like(latent)
+    return names, scales, duals
+
+
+def _primal_step(state, names, scales, config):
+    nodes = dict(state.nodes)
+    for name in names:
+        node_state, scale = state.nodes[name], scales[name]
+        # Preserve the established multiplication order.
+        delta = -config["eta_infer"] * scale * node_state.latent_grad
+        if config["max_step"] is not None:
+            norm = jnp.sqrt(jnp.sum(delta * delta, axis=-1, keepdims=True))
+            delta *= jnp.minimum(1.0, config["max_step"] / jnp.maximum(norm, 1e-12))
+        nodes[name] = node_state._replace(z_latent=node_state.z_latent + scale * delta)
+    return state._replace(nodes=nodes)
+
+
+def _dual_step(params, state, structure, names, scales, duals, dual_rate):
+    updated = {}
+    for name in names:
+        info = structure.nodes[name].node_info
+        # Recompute residuals after the primal step, using live parents.
+        _, projected = info.node_class.forward(
+            params.nodes[name],
+            gather_inputs(info, structure, state),
+            state.nodes[name],
+            info,
+        )
+        updated[name] = duals[name] + dual_rate * projected.error / scales[name]
+    return updated
+
+
+def _solve(params, initial_state, clamps, structure, collect_learning):
+    config = structure.config["inference"].config
+    names, scales, duals = _initialize_auxiliary(
+        initial_state, clamps, structure, config
+    )
+    average_count = max(
+        1, math.ceil(config["infer_steps"] * config["learning_average"])
+    )
+    first_average = max(0, config["infer_steps"] - average_count)
+    gradient_sum = jax.tree.map(jnp.zeros_like, params) if collect_learning else None
+
+    def iteration(index, carry):
+        state, duals, gradient_sum = carry
+        # 1. Neighbor-local forces at the current nonlinear beliefs.
+        state = _latent_gradients(
+            params, state, clamps, structure, duals, scales, config["penalty"]
+        )
+        # 2. Simultaneous primal update; clamped nodes remain fixed.
+        state = _primal_step(state, names, scales, config)
+        # 3. Optional local learning average, before this iteration's dual step.
+        if collect_learning:
+
+            def accumulate(total):
+                gradients = _parameter_gradients(
+                    params, state, clamps, structure, duals, scales, config["penalty"]
+                )
+                return jax.tree.map(lambda a, b: a + b, total, gradients)
+
+            gradient_sum = jax.lax.cond(
+                index >= first_average, accumulate, lambda total: total, gradient_sum
+            )
+        # 4. Integrate each factor's residual, except after the final primal step.
+        duals = jax.lax.cond(
+            index < config["infer_steps"] - 1,
+            lambda _: _dual_step(
+                params, state, structure, names, scales, duals, config["dual_rate"]
+            ),
+            lambda _: duals,
+            None,
+        )
+        return state, duals, gradient_sum
+
+    state, duals, gradient_sum = jax.lax.fori_loop(
+        0, config["infer_steps"], iteration, (initial_state, duals, gradient_sum)
+    )
+    state = _latent_gradients(
+        params, state, clamps, structure, duals, scales, config["penalty"]
+    )
+    if collect_learning:
+        gradient_sum = jax.tree.map(
+            lambda gradient: gradient / (config["infer_steps"] - first_average),
+            gradient_sum,
+        )
+    return state, duals, scales, gradient_sum
 
 
 class InferenceLocalALM(InferenceBase):
-    """Local constraint/error integration with optional token RMS units.
+    """PC-ALM with local dual populations and optional local RMS coordinates.
 
-    ``normalization='none'`` is ordinary PC-ALM. ``'rms'`` applies a local
-    diagonal change of units to constraints, activities, and duals together.
-    Scales and duals reset per sample/batch. ``dual_rate=0, normalization='none',
-    penalty=1`` reduces to ordinary unclipped SGD PC.
+    Train through infer_and_compute_gradients (as train_pcn does). Ordinary
+    weight gradients from final beliefs would discard the dual signal.
+    run_inference is for state-only evaluation; run_with_auxiliary also
+    exposes duals and scales for inspection.
 
-    Use the classification trainer or ``infer_and_compute_gradients`` for
-    learning. Bare state-only local gradients cannot retain auxiliary credit.
-    State-only ``run_inference`` is available for evaluation.
+    normalization="none", dual_rate=0, penalty=1 and unit scales recover
+    unclipped SGD PC. RMS scaling changes coordinate units, not predictions
+    or Jacobians. All auxiliary state resets at the start of each solve.
 
-    ``learning_average`` optionally averages the actual local weight gradients
-    over the final fraction of primal iterates, before their dual updates.
-    It adds parameter derivatives in that window, but no extra communication
-    edges or AD through inference. It does not average nonlinear states first.
+    learning_average is the final fraction of primal iterates whose local
+    parameter derivatives are averaged (0 uses the final iterate only).
+    max_step optionally caps each token's displacement in scaled units.
+    Finite-time convergence depends on the graph and step sizes.
     """
 
     requires_auxiliary_learning_state = True
 
     def __init__(
         self,
-        eta_infer=0.1,
-        infer_steps=60,
-        dual_rate=0.5,
-        penalty=1.0,
-        normalization="rms",
-        min_scale=0.001,
-        max_step=None,
-        learning_average=0.0,
-    ):
+        eta_infer: float = 0.1,
+        infer_steps: int = 60,
+        dual_rate: float = 0.5,
+        penalty: float = 1.0,
+        normalization: str = "rms",
+        min_scale: float = 0.001,
+        max_step: float | None = None,
+        learning_average: float = 0.0,
+    ) -> None:
         if normalization not in ("none", "rms"):
             raise ValueError("normalization must be none or rms")
         for name, value in [
@@ -219,131 +330,43 @@ class InferenceLocalALM(InferenceBase):
         raise NotImplementedError("PC-ALM needs auxiliary state; use run_inference")
 
     @staticmethod
-    def run_with_auxiliary(params, initial_state, clamps, structure):
-        return InferenceLocalALM._run(params, initial_state, clamps, structure, False)[
-            :3
-        ]
+    def run_inference(
+        params: GraphParams,
+        initial_state: GraphState,
+        clamps: dict[str, jax.Array],
+        structure: GraphStructure,
+    ) -> GraphState:
+        """Infer beliefs without a parameter update."""
+        return _solve(params, initial_state, clamps, structure, False)[0]
 
     @staticmethod
-    def _run(params, initial_state, clamps, structure, collect_learning):
-        cfg = structure.config["inference"].config
-        for name, node in structure.nodes.items():
-            info = node.node_info
-            if info.scaling_config is not None:
-                raise ValueError("PC-ALM requires muPC disabled")
-            if not info.in_degree and name not in clamps:
-                raise ValueError(f"PC-ALM requires source {name} to be clamped")
-            if (
-                info.in_degree
-                and info.out_degree
-                and name not in clamps
-                and not isinstance(info.energy, GaussianEnergy)
-            ):
-                raise ValueError("PC-ALM supports Gaussian hidden factors")
-        names = tuple(
-            n
-            for n, node in structure.nodes.items()
-            if node.node_info.in_degree
-            and node.node_info.out_degree
-            and n not in clamps
-        )
-        scales = {}
-        for name in names:
-            z = initial_state.nodes[name].z_latent
-            scale = (
-                jnp.sqrt(jnp.mean(z * z, axis=-1, keepdims=True))
-                if cfg["normalization"] == "rms"
-                else jnp.ones_like(z[..., :1])
-            )
-            scales[name] = jax.lax.stop_gradient(jnp.maximum(scale, cfg["min_scale"]))
-        duals = {
-            name: jnp.zeros_like(initial_state.nodes[name].z_latent) for name in names
-        }
-        average_count = max(1, math.ceil(cfg["infer_steps"] * cfg["learning_average"]))
-        first_average = max(0, cfg["infer_steps"] - average_count)
-        zero_trace = jax.tree.map(jnp.zeros_like, params) if collect_learning else None
-
-        def step(t, carry):
-            state, u, trace = carry
-            state = _local_force(
-                params, state, clamps, structure, u, scales, cfg["penalty"]
-            )
-            nodes = dict(state.nodes)
-            for name in names:
-                ns = state.nodes[name]
-                s = scales[name]
-                delta = -cfg["eta_infer"] * s * ns.latent_grad
-                if cfg["max_step"] is not None:
-                    norm = jnp.sqrt(jnp.sum(delta * delta, axis=-1, keepdims=True))
-                    delta *= jnp.minimum(
-                        1.0, cfg["max_step"] / jnp.maximum(norm, 1e-12)
-                    )
-                nodes[name] = ns._replace(z_latent=ns.z_latent + s * delta)
-            state = state._replace(nodes=nodes)
-            if collect_learning:
-
-                def accumulate(total):
-                    g = _local_weight_gradients(
-                        params, state, clamps, structure, u, scales, cfg["penalty"]
-                    )
-                    return jax.tree.map(lambda a, b: a + b, total, g)
-
-                trace = jax.lax.cond(
-                    t >= first_average, accumulate, lambda total: total, trace
-                )
-
-            def update_duals(_):
-                updated = {}
-                for name in names:
-                    info = structure.nodes[name].node_info
-                    _, projected = info.node_class.forward(
-                        params.nodes[name],
-                        gather_inputs(info, structure, state),
-                        state.nodes[name],
-                        info,
-                    )
-                    updated[name] = (
-                        u[name] + cfg["dual_rate"] * projected.error / scales[name]
-                    )
-                return updated
-
-            # PC-ALM learns after its final primal step, without a final dual step.
-            u = jax.lax.cond(
-                t < cfg["infer_steps"] - 1, update_duals, lambda _: u, None
-            )
-            return state, u, trace
-
-        state, duals, trace = jax.lax.fori_loop(
-            0, cfg["infer_steps"], step, (initial_state, duals, zero_trace)
-        )
-        state = _local_force(
-            params, state, clamps, structure, duals, scales, cfg["penalty"]
-        )
-        if collect_learning:
-            trace = jax.tree.map(
-                lambda g: g / (cfg["infer_steps"] - first_average), trace
-            )
-        return state, duals, scales, trace
+    def run_with_auxiliary(
+        params: GraphParams,
+        initial_state: GraphState,
+        clamps: dict[str, jax.Array],
+        structure: GraphStructure,
+    ) -> tuple[GraphState, dict[str, jax.Array], dict[str, jax.Array]]:
+        """Infer beliefs and return the final duals and coordinate scales."""
+        return _solve(params, initial_state, clamps, structure, False)[:3]
 
     @staticmethod
-    def run_inference(params, initial_state, clamps, structure):
-        return InferenceLocalALM.run_with_auxiliary(
-            params, initial_state, clamps, structure
-        )[0]
-
-    @staticmethod
-    def infer_and_compute_gradients(params, initial_state, clamps, structure):
-        cfg = structure.config["inference"].config
-        collect = cfg["learning_average"] > 0 and cfg["infer_steps"] > 0
-        state, duals, scales, grads = InferenceLocalALM._run(
+    def infer_and_compute_gradients(
+        params: GraphParams,
+        initial_state: GraphState,
+        clamps: dict[str, jax.Array],
+        structure: GraphStructure,
+    ) -> tuple[GraphParams, GraphState]:
+        """Infer and compute local parameter gradients with auxiliary credit intact."""
+        config = structure.config["inference"].config
+        collect = config["learning_average"] > 0 and config["infer_steps"] > 0
+        state, duals, scales, gradients = _solve(
             params, initial_state, clamps, structure, collect
         )
-        # Seal off the inference trajectory; AD below belongs to one factor only.
         state, duals, scales = jax.tree.map(
             jax.lax.stop_gradient, (state, duals, scales)
         )
         if not collect:
-            grads = _local_weight_gradients(
-                params, state, clamps, structure, duals, scales, cfg["penalty"]
+            gradients = _parameter_gradients(
+                params, state, clamps, structure, duals, scales, config["penalty"]
             )
-        return grads, state
+        return gradients, state

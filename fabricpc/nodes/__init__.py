@@ -36,6 +36,8 @@ from fabricpc.nodes.learned_position_embedding import (
     LearnedPositionEmbeddingNode,
     interpolate_position_embeddings,
 )
+from fabricpc.nodes.class_token_readout import ClassTokenReadoutNode
+from fabricpc.nodes.vit import create_vit_classifier
 
 __all__ = [
     # Base classes and mixins
@@ -63,4 +65,6 @@ __all__ = [
     "PatchEmbeddingNode",
     "LearnedPositionEmbeddingNode",
     "interpolate_position_embeddings",
+    "ClassTokenReadoutNode",
+    "create_vit_classifier",
 ]

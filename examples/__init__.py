@@ -1,8 +1,6 @@
 """
-Examples for fabricpc.
+Runnable examples built from the FabricPC library.
 
 Run examples from the project root:
-    python -m fabricpc.examples.mnist_demo
+    PYTHONPATH=. python examples/vit_classification_demo.py --help
 """
-
-from fabricpc.examples.plotting import visualize_experiment

@@ -18,19 +18,13 @@ from fabricpc.nodes.vit import create_vit_classifier
 from fabricpc.training.train_backprop import compute_forward_pass
 
 _REPO = Path(__file__).resolve().parents[1]
-_DEMO_PATH = _REPO / "examples" / "vit_classification_demo.py"
-
-
-def _load_demo():
-    spec = importlib.util.spec_from_file_location("vit_classification_demo", _DEMO_PATH)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 @pytest.fixture(scope="module")
 def demo():
-    return _load_demo()
+    from examples import vit_classification_demo
+
+    return vit_classification_demo
 
 
 def test_image_classification_loader_shapes_and_dtype(demo):
@@ -51,12 +45,18 @@ def test_image_classification_loader_shapes_and_dtype(demo):
 def test_image_classification_loader_shuffle_is_seeded(demo):
     images = np.arange(20, dtype=np.float32).reshape(20, 1, 1, 1)
     labels = np.eye(10, dtype=np.float32)[np.arange(20) % 10]
-    a = demo.ImageClassificationLoader(images, labels, batch_size=5, shuffle=True, seed=3)
-    b = demo.ImageClassificationLoader(images, labels, batch_size=5, shuffle=True, seed=3)
+    a = demo.ImageClassificationLoader(
+        images, labels, batch_size=5, shuffle=True, seed=3
+    )
+    b = demo.ImageClassificationLoader(
+        images, labels, batch_size=5, shuffle=True, seed=3
+    )
     first_a, _ = next(iter(a))
     first_b, _ = next(iter(b))
     np.testing.assert_array_equal(first_a, first_b)
-    c = demo.ImageClassificationLoader(images, labels, batch_size=5, shuffle=True, seed=99)
+    c = demo.ImageClassificationLoader(
+        images, labels, batch_size=5, shuffle=True, seed=99
+    )
     first_c, _ = next(iter(c))
     assert not np.array_equal(first_a, first_c)
 
@@ -346,3 +346,91 @@ def test_analyze_vit_results_from_demo_outputs(demo, tmp_path):
     assert analyze.main(["--runs-dir", str(out)]) == 0
     assert (out / "plots" / "pc_vs_backprop_comparison.png").is_file()
     assert (out / "plots" / "comparison_table.txt").is_file()
+
+
+def _alm_demo_args(tmp_path):
+    return [
+        "--mode",
+        "pc",
+        "--solver",
+        "local_alm",
+        "--disable_mupc",
+        "--synthetic",
+        "--dataset",
+        "mnist",
+        "--depth",
+        "1",
+        "--embed_dim",
+        "4",
+        "--num_heads",
+        "2",
+        "--mlp_dim",
+        "8",
+        "--batch_size",
+        "2",
+        "--dropout_rate",
+        "0",
+        "--max-train-batches",
+        "1",
+        "--max-test-batches",
+        "1",
+        "--output-dir",
+        str(tmp_path),
+    ]
+
+
+def test_demo_saves_each_epoch_before_training_finishes(demo, tmp_path):
+    import pickle
+
+    assert (
+        demo.main(
+            [
+                *_alm_demo_args(tmp_path),
+                "--epochs",
+                "2",
+                "--infer_steps",
+                "2",
+                "--eta_infer",
+                ".01",
+            ]
+        )
+        == 0
+    )
+    for epoch in (1, 2):
+        path = (
+            tmp_path
+            / "checkpoints"
+            / f"ckpt_pc_local_alm_mnist_seed0_epoch{epoch:03d}.pkl"
+        )
+        with path.open("rb") as f:
+            p = pickle.load(f)
+        assert p["epoch"] == epoch
+        assert all(np.isfinite(v).all() for v in jax.tree.leaves(p["params"]))
+
+
+def test_demo_saves_replay_batch_and_last_finite_optimizer_on_failure(demo, tmp_path):
+    import pickle
+
+    with pytest.raises(FloatingPointError):
+        demo.main(
+            [
+                *_alm_demo_args(tmp_path),
+                "--epochs",
+                "1",
+                "--infer_steps",
+                "60",
+                "--eta_infer",
+                "100",
+            ]
+        )
+    with (tmp_path / "checkpoints/failure_pc_local_alm_mnist_seed0.pkl").open(
+        "rb"
+    ) as f:
+        payload = pickle.load(f)
+    assert payload["state"] == "before_rejected_batch"
+    assert payload["batch_index"] == 1
+    assert "x" in payload["batch"] and "y" in payload["batch"]
+    assert all(
+        np.isfinite(v).all()
+        for v in jax.tree.leaves((payload["params"], payload["optimizer_state"]))
+    )

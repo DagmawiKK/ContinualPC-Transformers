@@ -74,6 +74,43 @@ backend extra (`cuda12`, `cuda13`, or `cpu`).
 
 ## Quickstart
 
+### PC-ALM image classification
+
+The PC-ALM solver is `fabricpc.core.InferenceLocalALM`. It uses live nonlinear
+predictions, neighbor-local derivatives and one local dual population per hidden
+Gaussian factor. RMS coordinate scaling and final-window gradient averaging are
+optional solver settings. Labels enter only the output factor; learning does not
+differentiate through inference.
+
+Use the existing ViT entry point for standard PC, PC-ALM and the BP control:
+
+```bash
+PYTHONPATH=. python examples/vit_classification_demo.py \
+  --mode pc --solver local_alm --dataset mnist --disable_mupc \
+  --eta_infer 0.1 --infer_steps 120 --dual_rate 0.5 \
+  --alm_learning_average 0.5 --output_precision 0.1 --dropout_rate 0 \
+  --output-dir runs/pc_alm_mnist
+```
+
+Use `--dataset cifar10` and a separate output directory for CIFAR-10. The same
+entry point supports `--solver spc` and `--mode backprop`. Step sizes and inference
+budgets still require validation for the chosen model and data.
+
+When using the library directly, train through `train_pcn` or the solver's
+`infer_and_compute_gradients` method. Computing ordinary PC gradients from final
+beliefs alone discards the dual signal and is rejected. State-only inference
+remains available through `run_inference`; `run_with_auxiliary` exposes duals and
+scales for inspection. `normalization="none"` selects unscaled PC-ALM at the
+library interface; the ViT command above uses the established RMS variant.
+
+Run the solver and training-integration checks with:
+
+```bash
+PYTHONPATH=. python -m pytest tests/test_local_alm.py tests/test_vit_classification_demo.py
+```
+
+### PC-Transformer language modeling
+
 Train the PC-Transformer on character-level Tiny Shakespeare:
 
 ```bash

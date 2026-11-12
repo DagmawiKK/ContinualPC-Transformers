@@ -47,6 +47,7 @@ from fabricpc.core.inference import (
     gather_inputs,
     run_inference,
 )
+from fabricpc.core.inference_alm import InferenceLocalALM
 
 # Initializers
 from fabricpc.core.initializers import (
@@ -96,6 +97,7 @@ __all__ = [
     "InferenceBase",
     "InferenceSGD",
     "InferenceSGDNormClip",
+    "InferenceLocalALM",
     "gather_inputs",
     "run_inference",
     # Initializers

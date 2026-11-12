@@ -1,11 +1,16 @@
 """Primal-dual PC recovers credit through local, live nonlinear factors."""
 
+import importlib
+import math
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import optax
 
 from fabricpc.core.inference import InferenceSGD, run_inference
+from fabricpc.core.activations import TanhActivation
 from fabricpc.core.inference_alm import InferenceLocalALM
 from fabricpc.core.learning import compute_local_weight_gradients
 from fabricpc.core.topology import Edge
@@ -17,6 +22,8 @@ from fabricpc.nodes.linear import Linear
 from fabricpc.nodes.vit import create_vit_classifier
 from fabricpc.training.train import get_graph_param_gradient
 from fabricpc.training.train_backprop import compute_forward_pass
+
+training = importlib.import_module("fabricpc.training.train")
 
 
 def problem(solver):
@@ -195,3 +202,248 @@ def test_four_block_vit_recovers_label_sensitive_patch_credit():
     cosine = actual @ expected / (np.linalg.norm(actual) * np.linalg.norm(expected))
     assert cosine > 0.9
     assert np.linalg.norm(flat(ga) - flat(gb)) > 0.1 * np.linalg.norm(expected)
+
+
+def stiff_problem():
+    structure, params, clamps, state = problem(
+        InferenceLocalALM(
+            eta_infer=0.1, dual_rate=0.5, infer_steps=120, learning_average=0.5
+        )
+    )
+    params = params._replace(
+        nodes={
+            **params.nodes,
+            "y": params.nodes["y"]._replace(weights={"h->y:in": jnp.array([[10.0]])}),
+        }
+    )
+    return structure, params, clamps, state
+
+
+@pytest.mark.parametrize("pmap", [False, True])
+def test_training_stops_and_supplies_last_finite_state_to_failure_callback(pmap):
+    s, p, c, _ = stiff_problem()
+    captured = []
+    optimizer = optax.adam(0.001)
+    with pytest.raises(FloatingPointError, match="epoch 1.*batch 1"):
+        training.train_pcn(
+            p,
+            s,
+            [c],
+            optimizer,
+            {
+                "num_epochs": 1,
+                "nonfinite_callback": lambda *args: captured.append(args),
+            },
+            jax.random.PRNGKey(1),
+            use_tqdm=False,
+            pmap_single_device=pmap,
+        )
+    assert len(captured) == 1
+    _, _, last_params, last_os, _, _, _ = captured[0]
+    for a, b in zip(jax.tree.leaves(last_params), jax.tree.leaves(p)):
+        np.testing.assert_array_equal(a, b)
+    for a, b in zip(jax.tree.leaves(last_os), jax.tree.leaves(optimizer.init(p))):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_optimizer_overflow_is_reported_even_if_energy_and_params_are_finite(
+    monkeypatch,
+):
+    s, p, c, st = stiff_problem()
+    enormous = jax.tree.map(lambda a: jnp.full_like(a, 1e30), p)
+    monkeypatch.setattr(
+        training,
+        "get_graph_param_gradient",
+        lambda *args: (enormous, jnp.array(1.0), st),
+    )
+    optimizer = optax.adam(0.001)
+    _, _, energy, _ = training.train_step(
+        p, optimizer.init(p), c, s, optimizer, jax.random.PRNGKey(1)
+    )
+    assert np.isnan(energy)
+
+
+@pytest.mark.parametrize("normalization", ["none", "rms"])
+def test_nonlinear_primal_dual_steps_and_local_partials_match_analytic_updates(
+    normalization,
+):
+    x = IdentityNode(shape=(1,), name="x")
+    hidden = Linear(shape=(1,), name="h", use_bias=False, activation=TanhActivation())
+    output = Linear(shape=(1,), name="y", use_bias=False, activation=TanhActivation())
+    solver = InferenceLocalALM(
+        eta_infer=0.1,
+        infer_steps=2,
+        dual_rate=0.2,
+        penalty=1.3,
+        normalization=normalization,
+    )
+    structure = graph(
+        nodes=[x, hidden, output],
+        edges=[
+            Edge(source=x, target=hidden.slot("in")),
+            Edge(source=hidden, target=output.slot("in")),
+        ],
+        task_map=TaskMap(x=x, y=output),
+        inference=solver,
+        graph_state_initializer=FeedforwardStateInit(),
+    )
+    params = initialize_params(structure, jax.random.PRNGKey(0))
+    params = params._replace(
+        nodes={
+            **params.nodes,
+            "h": params.nodes["h"]._replace(weights={"x->h:in": jnp.array([[0.8]])}),
+            "y": params.nodes["y"]._replace(weights={"h->y:in": jnp.array([[1.2]])}),
+        }
+    )
+    clamps = {"x": jnp.array([[0.4]]), "y": jnp.array([[0.2]])}
+    initial = initialize_graph_state(
+        structure, 1, jax.random.PRNGKey(1), clamps=clamps, params=params
+    )
+    initial = initial._replace(
+        nodes={
+            **initial.nodes,
+            "h": initial.nodes["h"]._replace(z_latent=jnp.array([[-0.5]])),
+        }
+    )
+    # Independent scalar equations: the output tanh derivative changes after
+    # each primal step. A frozen Jacobian or a misplaced final dual step fails.
+    scale = 0.5 if normalization == "rms" else 1.0
+    h, dual = -0.5, 0.0
+    prediction = math.tanh(0.8 * 0.4)
+    for index in range(2):
+        output_prediction = math.tanh(1.2 * h)
+        force = (
+            1.3 * (h - prediction) / scale**2
+            + dual / scale
+            - 1.2 * (1 - output_prediction**2) * (0.2 - output_prediction)
+        )
+        h -= 0.1 * scale**2 * force
+        if index == 0:
+            dual += 0.2 * (h - prediction) / scale
+    _, actual_duals, _ = solver.run_with_auxiliary(params, initial, clamps, structure)
+    gradients, final = solver.infer_and_compute_gradients(
+        params, initial, clamps, structure
+    )
+    expected_hidden_gradient = (
+        -(1.3 * (h - prediction) / scale + dual) / scale * (1 - prediction**2) * 0.4
+    )
+    expected_output_gradient = (
+        -(0.2 - math.tanh(1.2 * h)) * (1 - math.tanh(1.2 * h) ** 2) * h
+    )
+    np.testing.assert_allclose(final.nodes["h"].z_latent, h, atol=1e-6)
+    np.testing.assert_allclose(actual_duals["h"], dual, atol=1e-6)
+    np.testing.assert_allclose(final.nodes["y"].z_mu, math.tanh(1.2 * h), atol=1e-6)
+    np.testing.assert_allclose(
+        gradients.nodes["h"].weights["x->h:in"], expected_hidden_gradient, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        gradients.nodes["y"].weights["h->y:in"], expected_output_gradient, atol=1e-6
+    )
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"normalization": "unknown"},
+        {"eta_infer": 0},
+        {"eta_infer": float("nan")},
+        {"eta_infer": True},
+        {"infer_steps": -1},
+        {"infer_steps": 0.5},
+        {"infer_steps": True},
+        {"dual_rate": -0.1},
+        {"penalty": 0},
+        {"min_scale": 0},
+        {"max_step": 0},
+        {"learning_average": 1.1},
+        {"learning_average": float("nan")},
+        {"learning_average": True},
+    ],
+)
+def test_invalid_solver_settings_are_rejected(config):
+    with pytest.raises(ValueError):
+        InferenceLocalALM(**config)
+
+
+def test_solver_is_available_through_the_core_interface():
+    from fabricpc.core import InferenceLocalALM as public_solver
+
+    assert public_solver is InferenceLocalALM
+
+
+@pytest.mark.parametrize("normalization", ["none", "rms"])
+def test_branched_graph_sums_credit_from_both_children(normalization):
+    x = IdentityNode(shape=(1,), name="x")
+    a = Linear(shape=(1,), name="a", use_bias=False)
+    b = Linear(shape=(1,), name="b", use_bias=False)
+    y = Linear(shape=(1,), name="y", use_bias=False)
+    solver = InferenceLocalALM(
+        eta_infer=0.05,
+        dual_rate=0.2,
+        infer_steps=800,
+        normalization=normalization,
+        learning_average=0.5,
+    )
+    structure = graph(
+        nodes=[x, a, b, y],
+        edges=[
+            Edge(source=x, target=a.slot("in")),
+            Edge(source=a, target=b.slot("in")),
+            Edge(source=a, target=y.slot("in")),
+            Edge(source=b, target=y.slot("in")),
+        ],
+        task_map=TaskMap(x=x, y=y),
+        inference=solver,
+        graph_state_initializer=FeedforwardStateInit(),
+    )
+    params = initialize_params(structure, jax.random.PRNGKey(0))
+    weights = {
+        "a": {"x->a:in": 1.5},
+        "b": {"a->b:in": 0.5},
+        "y": {"a->y:in": 0.7, "b->y:in": -0.2},
+    }
+    params = params._replace(
+        nodes={
+            **params.nodes,
+            **{
+                name: params.nodes[name]._replace(
+                    weights={key: jnp.array([[value]]) for key, value in values.items()}
+                )
+                for name, values in weights.items()
+            },
+        }
+    )
+    batch = {"x": jnp.ones((1, 1)), "y": jnp.array([[0.3]])}
+    gradients, _, final = jax.jit(
+        lambda p: get_graph_param_gradient(p, batch, structure, jax.random.PRNGKey(1))
+    )(params)
+    # y_hat = .7*a - .2*b = .9, a=1.5*x, b=.5*a.
+    # Credit into a includes its direct path and the path through b.
+    expected = {
+        "a": {"x->a:in": 0.36},
+        "b": {"a->b:in": -0.18},
+        "y": {"a->y:in": 0.9, "b->y:in": 0.45},
+    }
+    np.testing.assert_allclose(final.nodes["a"].z_latent, 1.5, atol=1e-4)
+    np.testing.assert_allclose(final.nodes["b"].z_latent, 0.75, atol=1e-4)
+    for name, values in expected.items():
+        for key, value in values.items():
+            np.testing.assert_allclose(
+                gradients.nodes[name].weights[key], value, atol=2e-4
+            )
+
+
+def test_scales_are_label_independent_and_auxiliary_state_resets_each_solve():
+    structure, params, clamps, initial = problem(InferenceLocalALM(infer_steps=8))
+    first = InferenceLocalALM.run_with_auxiliary(params, initial, clamps, structure)
+    repeated = InferenceLocalALM.run_with_auxiliary(params, initial, clamps, structure)
+    for a, b in zip(jax.tree.leaves(first), jax.tree.leaves(repeated)):
+        np.testing.assert_array_equal(a, b)
+    changed_clamps = {**clamps, "y": jnp.ones((1, 1))}
+    changed_initial = initialize_graph_state(
+        structure, 1, jax.random.PRNGKey(1), clamps=changed_clamps, params=params
+    )
+    _, _, changed_scales = InferenceLocalALM.run_with_auxiliary(
+        params, changed_initial, changed_clamps, structure
+    )
+    np.testing.assert_array_equal(first[2]["h"], changed_scales["h"])
