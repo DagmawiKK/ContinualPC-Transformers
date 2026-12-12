@@ -53,7 +53,9 @@ def _factor_energy(params, inputs, node_state, info, dual, scale, penalty, free_
     return total, projected
 
 
-def _latent_gradients(params, state, clamps, structure, duals, scales, penalty):
+def _latent_gradients(
+    params, state, clamps, structure, duals, scales, penalty, *, observe_message=None
+):
     """Sum self derivatives and messages to immediate parents, one factor at a time."""
     state = InferenceBase.zero_grads(params, state, clamps, structure)
     for name, node in structure.nodes.items():
@@ -91,6 +93,8 @@ def _latent_gradients(params, state, clamps, structure, duals, scales, penalty):
         nodes = {**state.nodes, name: projected}
         for edge, gradient in input_grads.items():
             parent = structure.edges[edge].source
+            if observe_message is not None:
+                observe_message(parent, gradient)
             nodes[parent] = nodes[parent]._replace(
                 latent_grad=nodes[parent].latent_grad + gradient
             )

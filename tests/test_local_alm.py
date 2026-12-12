@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import optax
 
-from fabricpc.core.inference import InferenceSGD, run_inference
+from fabricpc.core.inference import InferenceSGD, InferenceSGDNormClip, run_inference
 from fabricpc.core.activations import TanhActivation
 from fabricpc.core.inference_alm import InferenceLocalALM
 from fabricpc.core.learning import compute_local_weight_gradients
@@ -86,6 +86,46 @@ def test_zero_dual_rate_unscaled_solver_recovers_classical_pc():
     np.testing.assert_allclose(
         actual.nodes["h"].z_latent, expected.nodes["h"].z_latent, atol=1e-6
     )
+
+
+@pytest.mark.parametrize(
+    "solver",
+    [
+        InferenceSGDNormClip(eta_infer=0.1, infer_steps=8, max_norm=0.3),
+        InferenceLocalALM(eta_infer=0.1, infer_steps=8, dual_rate=0.5, max_step=0.2),
+    ],
+)
+def test_credit_trace_matches_solver_and_isolates_label_changes(solver):
+    from diagnostics.vit_credit_trace import LAYER_METRICS, trace_credit
+
+    structure, params, _, _ = problem(solver)
+    clamps = {"x": jnp.ones((2, 1)), "y": jnp.array([[0.0], [1.0]])}
+    key = jax.random.PRNGKey(1)
+
+    def run(clamps):
+        initial = initialize_graph_state(structure, 2, key, clamps=clamps, params=params)
+        final, duals, (metrics, _, _) = trace_credit(params, initial, clamps, structure)
+        expected = run_inference(params, initial, clamps, structure)
+        np.testing.assert_allclose(
+            final.nodes["h"].z_latent, expected.nodes["h"].z_latent, atol=1e-6
+        )
+        if isinstance(solver, InferenceLocalALM):
+            _, expected_duals, _ = solver.run_with_auxiliary(params, initial, clamps, structure)
+            np.testing.assert_allclose(duals["h"], expected_duals["h"], atol=1e-6)
+        return dict(zip(LAYER_METRICS, np.asarray(metrics)[:, 0, :].T))
+
+    metrics = run(clamps)
+    assert metrics["prediction_error_energy"][0] == 0
+    np.testing.assert_allclose(metrics["incoming_label_rms"][0], 1.0)
+    if isinstance(solver, InferenceSGDNormClip):
+        # Both messages exceed the clip and have the same sign.
+        assert metrics["displacement_label_rms"][0] == 0
+    else:
+        assert metrics["displacement_label_rms"][0] > 0
+    control = run({**clamps, "y": jnp.zeros_like(clamps["y"])})
+    for name in LAYER_METRICS:
+        if name.endswith("_label_rms"):
+            np.testing.assert_array_equal(control[name], 0.0)
 
 
 def test_training_entry_point_keeps_the_dual_learning_signal():

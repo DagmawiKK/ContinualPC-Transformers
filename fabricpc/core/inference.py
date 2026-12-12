@@ -137,6 +137,8 @@ class InferenceBase(ABC):
         state: GraphState,
         clamps: Dict[str, jnp.ndarray],
         structure: GraphStructure,
+        *,
+        observe_message=None,
     ) -> GraphState:
         """
         Phase 2: Forward pass value & grad; accumulate latent grads.
@@ -150,6 +152,9 @@ class InferenceBase(ABC):
         without re-scaling pre-existing accumulations from previously
         iterated downstream successors — those were already scaled by
         their own ``topdown_grad_scale``.
+
+        The optional observer receives each scaled child derivative and its
+        parent name before it is added to the parent's net gradient.
         """
         for node_name in structure.nodes:
             # Get node and its info
@@ -191,6 +196,8 @@ class InferenceBase(ABC):
             # Accumulate gradient contributions to pre-synaptic nodes (local backward pass to in-neighbors)
             for edge_key, grad in inedge_grads.items():
                 source_name = structure.edges[edge_key].source
+                if observe_message is not None:
+                    observe_message(source_name, grad)
                 latent_grad = state.nodes[source_name].latent_grad + grad
                 state = update_node_in_state(
                     state, source_name, latent_grad=latent_grad
