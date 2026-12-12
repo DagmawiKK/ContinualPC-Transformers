@@ -212,6 +212,14 @@ def train_step(
     Returns:
         Tuple of (updated_params, updated_opt_state, energy_per_sample, final_state)
     """
+    params, opt_state, energy, final_state, _ = _train_step_with_gradients(
+        params, opt_state, batch, structure, optimizer, rng_key
+    )
+    return params, opt_state, energy, final_state
+
+
+def _train_step_with_gradients(params, opt_state, batch, structure, optimizer, rng_key):
+    """Run the single-device update and expose the raw gradients used by Optax."""
     grads, energy, final_state = get_graph_param_gradient(
         params, batch, structure, rng_key
     )
@@ -221,7 +229,7 @@ def train_step(
     params = cast(GraphParams, optax.apply_updates(params, updates))
     energy = _checked_energy(energy, grads, params, opt_state, structure)
 
-    return params, opt_state, energy, final_state
+    return params, opt_state, energy, final_state, grads
 
 
 def train_step_pmap(

@@ -1,25 +1,32 @@
-"""Trace label-dependent credit in a frozen FabricPC ViT.
+"""Compare credit propagation in standard PC and PC-ALM on a FabricPC ViT.
 
 Run from the repository root with `python -m diagnostics.vit_credit_trace --help`.
-The CSV records the forces and raw hidden prediction error energy before each
-primal step, and the displacement produced by that step. The gradient JSON
-compares the solver's actual learning gradient at the configured budget with
-an independent feedforward BP reference. BP never enters the local dynamics.
+Pass --epochs to trace selected batches during training. The optimizer's raw
+gradient is compared with feedforward BP on the same full batch and weights.
+Paired-label traces use a subset of the batch and leave the optimizer alone.
+Omit --epochs for a single frozen-weight probe on held-out images.
 """
 
 import argparse
 import csv
 import hashlib
 import json
+import math
 import pickle
 import time
 from pathlib import Path
 
+from examples.vit_classification_demo import (
+    DATASET_SPECS,
+    ImageClassificationLoader,
+    load_dataset,
+    plt,
+    save_checkpoint_atomic,
+)
 import jax
 import jax.numpy as jnp
 import numpy as np
-
-from examples.vit_classification_demo import DATASET_SPECS, load_dataset, plt
+import optax
 from fabricpc.core.inference import InferenceSGD, InferenceSGDNormClip
 from fabricpc.core.inference_alm import (
     InferenceLocalALM,
@@ -31,8 +38,8 @@ from fabricpc.core.inference_alm import (
 from fabricpc.graph_initialization import initialize_params
 from fabricpc.graph_initialization.state_initializer import initialize_graph_state
 from fabricpc.nodes.vit import create_vit_classifier
-from fabricpc.training.train import get_graph_param_gradient
-from fabricpc.training.train_backprop import compute_forward_pass
+from fabricpc.training.train import _train_step_with_gradients, get_graph_param_gradient
+from fabricpc.training.train_backprop import compute_forward_pass, eval_step_backprop
 
 
 def rms(value):
@@ -161,9 +168,16 @@ LAYER_METRICS = (
 )
 METHOD_NAMES = {
     "standard_pc": "Standard PC",
-    "alm_no_dual": "RMS PC (dual off)",
     "pc_alm": "PC-ALM",
 }
+GRADIENT_METRICS = ("norm", "bp_norm", "norm_over_bp", "cosine", "relative_error")
+TRACE_COLUMNS = (
+    "steps_taken",
+    "factor",
+    *LAYER_METRICS,
+    "weighted_head_ce",
+    "weighted_control_head_ce",
+)
 
 
 def compare_gradients(gradient, reference):
@@ -179,9 +193,7 @@ def compare_gradients(gradient, reference):
 
     actual, expected = flatten(gradient), flatten(reference)
     if not (np.all(np.isfinite(actual)) and np.all(np.isfinite(expected))):
-        return dict.fromkeys(
-            ("norm", "bp_norm", "norm_over_bp", "cosine", "relative_error")
-        )
+        return dict.fromkeys(GRADIENT_METRICS)
     norm, bp_norm = np.linalg.norm(actual), np.linalg.norm(expected)
     return {
         "norm": float(norm),
@@ -201,11 +213,14 @@ def compare_gradients(gradient, reference):
 def write_plot(path, layers, results, gradients):
     incoming_col = LAYER_METRICS.index("incoming_label_rms")
     energy_col = LAYER_METRICS.index("prediction_error_energy")
-    fig, axes = plt.subplots(2, 3, figsize=(15, 8), layout="constrained")
+    fig = plt.figure(figsize=(14, 8), layout="constrained")
+    layout = fig.add_gridspec(2, 6)
+    top = [fig.add_subplot(layout[0, start : start + 3]) for start in (0, 3)]
+    bottom = [fig.add_subplot(layout[1, start : start + 2]) for start in (0, 2, 4)]
     panels = [series[:, :, incoming_col].T for series in results.values()]
     peak = max((panel[np.isfinite(panel)].max(initial=0) for panel in panels))
     log_peak = np.log10(peak) if peak else 0
-    for ax, (method, _), panel in zip(axes[0], results.items(), panels):
+    for ax, (method, _), panel in zip(top, results.items(), panels):
         # Mask zeros and nonfinite entries. The common scale shows 10 decades.
         masked = np.ma.masked_where(~np.isfinite(panel) | (panel <= 0), panel)
         image = ax.imshow(
@@ -219,20 +234,20 @@ def write_plot(path, layers, results, gradients):
         ax.set_facecolor("#e9e9e9")
         ax.set_title(METHOD_NAMES[method])
         ax.set_xlabel("Primal steps already taken")
-        ax.set_yticks(range(len(layers)), layers if ax is axes[0, 0] else [])
-    fig.colorbar(image, ax=axes[0], label="log₁₀ incoming label-dependent gradient RMS")
+        ax.set_yticks(range(len(layers)), layers if ax is top[0] else [])
+    fig.colorbar(image, ax=top, label="log₁₀ incoming label-dependent gradient RMS")
 
     patch = layers.index("patch_embed")
     for method, series in results.items():
         label = METHOD_NAMES[method]
         incoming = series[:, patch, incoming_col]
         energy = series[:, patch, energy_col]
-        axes[1, 0].plot(np.where(incoming > 0, incoming, np.nan), label=label)
-        axes[1, 1].plot(np.where(energy > 0, energy, np.nan), label=label)
+        bottom[0].plot(np.where(incoming > 0, incoming, np.nan), label=label)
+        bottom[1].plot(np.where(energy > 0, energy, np.nan), label=label)
         error = [gradients[method][layer]["true"]["relative_error"] for layer in layers]
-        axes[1, 2].plot(range(len(layers)), error, marker=".", label=label)
+        bottom[2].plot(range(len(layers)), error, marker=".", label=label)
     for ax, title in zip(
-        axes[1],
+        bottom,
         (
             "Patch embedding · incoming credit",
             "Patch embedding · prediction error energy",
@@ -241,15 +256,299 @@ def write_plot(path, layers, results, gradients):
     ):
         ax.set_title(title)
         ax.grid(alpha=0.3)
-    for ax in axes[1, :2]:
+    for ax in bottom[:2]:
         if any(np.any(np.isfinite(line.get_ydata())) for line in ax.lines):
             ax.set_yscale("log")
         ax.set_xlabel("Primal steps already taken")
-    axes[1, 2].axhline(1, color="#777", linestyle="--", linewidth=1)
-    axes[1, 2].set_xticks(range(len(layers)), layers, rotation=65, ha="right")
-    axes[1, 0].legend(loc="lower right")
+    bottom[2].axhline(1, color="#777", linestyle="--", linewidth=1)
+    bottom[2].set_xticks(range(len(layers)), layers, rotation=65, ha="right")
+    bottom[0].legend(loc="lower right")
     fig.savefig(path, dpi=150)
     plt.close(fig)
+
+
+def make_credit_probe(structure):
+    x, y = structure.task_map["x"], structure.task_map["y"]
+
+    @jax.jit
+    def probe(params, images, labels, key):
+        clamps = {
+            x: jnp.concatenate((images, images)),
+            y: jnp.concatenate((labels, jnp.roll(labels, 1, axis=-1))),
+        }
+        initial = initialize_graph_state(
+            structure, 2 * images.shape[0], key, clamps=clamps, params=params
+        )
+        return trace_credit(params, initial, clamps, structure)[2]
+
+    return probe
+
+
+def write_trace(writer, prefix, layers, series, ce, control_ce):
+    writer.writerows(
+        (*prefix, step, name, *values, ce[step], control_ce[step])
+        for step, factors in enumerate(series)
+        for name, values in zip(layers, factors)
+    )
+
+
+def make_bp_reference(structure):
+    head = structure.task_map["y"]
+    weighted_energy = structure.nodes[head].node_info.energy
+
+    def loss(params, batch, key):
+        state = compute_forward_pass(params, structure, batch, key)
+        return weighted_energy.energy(
+            batch["y"], state.nodes[head].z_mu, weighted_energy.config
+        ).sum()
+
+    # FabricPC's local gradients use summed factor energies.
+    return jax.jit(jax.grad(loss))
+
+
+def write_training_plot(path, histories, probes):
+    fig, axes = plt.subplots(2, 2, figsize=(11, 8), layout="constrained")
+    for method, history in histories.items():
+        updates, ce, accuracy = zip(*history)
+        label = METHOD_NAMES[method]
+        axes[0, 0].plot(updates, np.asarray(accuracy) * 100, "o-", label=label)
+        axes[0, 1].plot(updates, ce, "o-")
+        if probes[method]:
+            updates, error, incoming = zip(*probes[method])
+            axes[1, 0].plot(updates, np.asarray(error, dtype=float), ".-")
+            axes[1, 1].plot(updates, incoming, ".-")
+
+    axes[1, 0].axhline(1, color="#777", linestyle="--", linewidth=1)
+    axes[1, 0].set_yscale("symlog", linthresh=1)
+    axes[1, 1].set_yscale("symlog", linthresh=1e-10)
+    for ax, title in zip(
+        axes.flat,
+        (
+            "Validation accuracy (%)",
+            "Validation cross-entropy",
+            "Patch gradient relative error vs BP",
+            "Peak incoming label-dependent RMS at patch embedding",
+        ),
+    ):
+        ax.set_title(title)
+        ax.set_xlabel("Completed optimizer updates")
+        ax.grid(alpha=0.3)
+    axes[0, 0].legend()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def run_training(
+    args, base, solvers, initial_params, state_key, images, labels, metadata
+):
+    order = np.random.default_rng(args.data_seed).permutation(len(images))
+    validation_indices = order[: args.validation_size]
+    train_indices = order[args.validation_size :][: args.train_size]
+    if (
+        len(validation_indices) != args.validation_size
+        or len(train_indices) < args.batch_size
+    ):
+        raise ValueError("Dataset is too small for the validation split and batch size")
+    if args.train_size is not None and len(train_indices) != args.train_size:
+        raise ValueError("Dataset is too small for the requested training split")
+
+    probe_size = min(args.probe_size, args.batch_size)
+    metadata.update(
+        trace_examples_per_batch=probe_size,
+        validation_source="held_out_training_split",
+        validation_readout="feedforward",
+    )
+    args.output_dir.mkdir(parents=True, exist_ok=False)
+    (args.output_dir / "config.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    np.savez(
+        args.output_dir / "split.npz",
+        train=train_indices,
+        validation=validation_indices,
+    )
+    train_images, train_labels = images[train_indices], labels[train_indices]
+    valid_loader = ImageClassificationLoader(
+        images[validation_indices],
+        labels[validation_indices],
+        max(args.batch_size, 128),
+        shuffle=False,
+        drop_last=False,
+    )
+    x, y = base.task_map["x"], base.task_map["y"]
+    layers = tuple(name for name in base.node_order if name not in (x, y))
+    bp = make_bp_reference(base)
+    optimizer = optax.adamw(args.learning_rate, weight_decay=args.weight_decay)
+    patch_index = layers.index("patch_embed")
+    incoming_col = LAYER_METRICS.index("incoming_label_rms")
+    histories, probes = {}, {}
+    completed = {}
+
+    @jax.jit
+    def evaluate_batch(params, batch):
+        return eval_step_backprop(params, batch, base, state_key)
+
+    def validate(params):
+        ce_sum = correct_sum = count_sum = 0
+        for x_valid, y_valid in valid_loader:
+            ce, correct, count = evaluate_batch(
+                params, {"x": jnp.asarray(x_valid), "y": jnp.asarray(y_valid)}
+            )
+            count = int(count)
+            ce_sum += float(ce) * count
+            correct_sum += int(correct)
+            count_sum += count
+        return ce_sum / count_sum, correct_sum / count_sum
+
+    def train_method(method, solver, trace_file, gradient_file, metrics_file):
+        structure = base._replace(config={**base.config, "inference": solver})
+        loader = ImageClassificationLoader(
+            train_images, train_labels, args.batch_size, seed=args.data_seed
+        )
+        probe = make_credit_probe(structure)
+        trace_writer = csv.writer(trace_file)
+        gradient_writer = csv.writer(gradient_file)
+        metrics_writer = csv.writer(metrics_file)
+        params, opt_state = initial_params, optimizer.init(initial_params)
+        updates, best = 0, (-math.inf, -math.inf)
+        history, patch_probes = histories[method], probes[method]
+
+        @jax.jit
+        def step(params, opt_state, batch, key):
+            candidate, new_opt_state, energy, _, gradient = _train_step_with_gradients(
+                params, opt_state, batch, structure, optimizer, key
+            )
+            finite = jax.tree.reduce(
+                lambda valid, leaf: valid & jnp.all(jnp.isfinite(leaf)),
+                (candidate, new_opt_state, gradient),
+                initializer=jnp.isfinite(energy),
+            )
+            return candidate, new_opt_state, energy, gradient, finite
+
+        def record_validation(epoch, mean_energy):
+            nonlocal best
+            checkpoint = {
+                "params": jax.device_get(params),
+                "dataset": args.dataset,
+                "update": updates,
+                "epoch": epoch,
+                "method": method,
+                "config": metadata,
+            }
+            save_checkpoint_atomic(args.output_dir / f"{method}_last.pkl", checkpoint)
+            ce, accuracy = validate(params)
+            status = "ok" if math.isfinite(ce) else "nonfinite_validation"
+            metrics_writer.writerow(
+                (method, epoch, updates, mean_energy, ce, accuracy, status)
+            )
+            metrics_file.flush()
+            history.append((updates, ce, accuracy))
+            if math.isfinite(ce) and (accuracy, -ce) > best:
+                best = accuracy, -ce
+                save_checkpoint_atomic(
+                    args.output_dir / f"{method}_best.pkl", checkpoint
+                )
+            print(
+                f"{METHOD_NAMES[method]} | epoch {epoch}/{args.epochs} | "
+                f"validation CE {ce:.4f} | accuracy {accuracy:.2%}",
+                flush=True,
+            )
+
+        record_validation(0, None)
+        for epoch in range(1, args.epochs + 1):
+            energy_sum = 0.0
+            for batch_index, (x_batch, y_batch) in enumerate(loader, start=1):
+                key = jax.random.fold_in(state_key, updates)
+                batch = {"x": jnp.asarray(x_batch), "y": jnp.asarray(y_batch)}
+                candidate, new_opt_state, energy, gradient, finite = step(
+                    params, opt_state, batch, key
+                )
+                finite, energy = bool(finite), float(energy)
+                observe = (
+                    not finite
+                    or batch_index == 1
+                    or updates % args.log_every == 0
+                    or (epoch == args.epochs and batch_index == len(loader))
+                )
+                if observe:
+                    prefix = (method, epoch, batch_index, updates)
+                    observed_gradient, reference = jax.device_get(
+                        (gradient, bp(params, batch, key))
+                    )
+                    patch_error = None
+                    for factor in (*layers, y):
+                        if not jax.tree.leaves(reference.nodes[factor]):
+                            continue
+                        scores = compare_gradients(
+                            observed_gradient.nodes[factor], reference.nodes[factor]
+                        )
+                        gradient_writer.writerow(
+                            (*prefix, factor, *(scores[k] for k in GRADIENT_METRICS))
+                        )
+                        if factor == "patch_embed":
+                            patch_error = scores["relative_error"]
+                    gradient_file.flush()
+                    series, ce, control_ce = map(
+                        np.asarray,
+                        probe(
+                            params, batch["x"][:probe_size], batch["y"][:probe_size], key
+                        ),
+                    )
+                    write_trace(trace_writer, prefix, layers, series, ce, control_ce)
+                    trace_file.flush()
+                    patch_peak = float(np.max(series[:, patch_index, incoming_col]))
+                    patch_probes.append((updates, patch_error, patch_peak))
+                if not finite:
+                    save_checkpoint_atomic(
+                        args.output_dir / f"{method}_failure.pkl",
+                        {
+                            "params": jax.device_get(params),
+                            "batch": jax.device_get(batch),
+                            "state_key": jax.device_get(key),
+                            "config": metadata,
+                            "dataset": args.dataset,
+                            "update": updates,
+                            "epoch": epoch,
+                            "batch_index": batch_index,
+                            "method": method,
+                        },
+                    )
+                    metrics_writer.writerow(
+                        (method, epoch, updates, energy, None, None, "nonfinite_attempt")
+                    )
+                    metrics_file.flush()
+                    print(
+                        f"{METHOD_NAMES[method]} stopped at update {updates + 1}",
+                        flush=True,
+                    )
+                    return False
+                params, opt_state = candidate, new_opt_state
+                updates += 1
+                energy_sum += energy
+            record_validation(epoch, energy_sum / len(loader))
+        return True
+
+    with (
+        (args.output_dir / "trace.csv").open("w", newline="") as trace_file,
+        (args.output_dir / "gradients.csv").open("w", newline="") as gradient_file,
+        (args.output_dir / "training.csv").open("w", newline="") as metrics_file,
+    ):
+        batch_columns = ("method", "epoch", "batch_index", "updates_completed")
+        csv.writer(trace_file).writerow((*batch_columns, *TRACE_COLUMNS))
+        csv.writer(gradient_file).writerow(
+            (*batch_columns, "factor", *GRADIENT_METRICS)
+        )
+        csv.writer(metrics_file).writerow(
+            (
+                "method", "epoch", "updates_completed", "solver_energy",
+                "validation_ce", "validation_accuracy", "status",
+            )
+        )
+        for method, solver in solvers.items():
+            histories[method], probes[method] = [], []
+            completed[method] = train_method(
+                method, solver, trace_file, gradient_file, metrics_file
+            )
+    write_training_plot(args.output_dir / "training.png", histories, probes)
+    return 0 if all(completed.values()) else 1
 
 
 def parse_args():
@@ -266,6 +565,13 @@ def parse_args():
     )
     parser.add_argument("--steps", type=int, default=120)
     parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--epochs", type=int, help="Enable training for both solvers")
+    parser.add_argument("--train-size", type=int, help="Default is all training images")
+    parser.add_argument("--validation-size", type=int, default=1024)
+    parser.add_argument("--learning-rate", type=float, default=1e-3)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--log-every", type=int, default=100, help="Probe interval")
+    parser.add_argument("--probe-size", type=int, default=8, help="Paired trace size")
     parser.add_argument("--seed", type=int, default=0, help="Model initialization seed")
     parser.add_argument("--data-seed", type=int, default=1729)
     parser.add_argument("--depth", type=int, default=4)
@@ -279,9 +585,22 @@ def parse_args():
     parser.add_argument("--pc-eta", type=float, default=0.001)
     parser.add_argument("--alm-eta", type=float, default=0.1)
     parser.add_argument("--dual-rate", type=float, default=0.5)
+    parser.add_argument("--alm-max-step", type=float, help="Cap ALM steps in RMS units")
+    parser.add_argument("--alm-learning-average", type=float, default=0.5)
     args = parser.parse_args()
     if args.steps <= 0 or args.batch_size <= 0:
         parser.error("--steps and --batch-size must be positive")
+    if args.epochs is not None:
+        if min(args.epochs, args.validation_size, args.log_every, args.probe_size) <= 0:
+            parser.error(
+                "--epochs, --validation-size, --log-every and --probe-size must be positive"
+            )
+        if args.train_size is not None and args.train_size < args.batch_size:
+            parser.error("--train-size must fit at least one full training batch")
+        if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
+            parser.error("--learning-rate must be finite and positive")
+        if not math.isfinite(args.weight_decay) or args.weight_decay < 0:
+            parser.error("--weight-decay must be finite and nonnegative")
     return args
 
 
@@ -290,17 +609,12 @@ def main():
     spec = DATASET_SPECS[args.dataset]
     solvers = {
         "standard_pc": InferenceSGDNormClip(args.pc_eta, args.steps, max_norm=5),
-        "alm_no_dual": InferenceLocalALM(
-            args.alm_eta,
-            args.steps,
-            dual_rate=0,
-            learning_average=0.5,
-        ),
         "pc_alm": InferenceLocalALM(
             args.alm_eta,
             args.steps,
             dual_rate=args.dual_rate,
-            learning_average=0.5,
+            max_step=args.alm_max_step,
+            learning_average=args.alm_learning_average,
         ),
     }
     base = create_vit_classifier(
@@ -341,7 +655,27 @@ def main():
             ),
         }
 
-    _, _, x_test, y_test = load_dataset(args.dataset, cache_dir=args.data_dir)
+    metadata = {
+        **vars(args),
+        "checkpoint": str(args.checkpoint) if args.checkpoint else None,
+        "output_dir": str(args.output_dir),
+        "patch_size": base.config["patch_size"],
+        "checkpoint_info": checkpoint_info,
+        "jax_version": jax.__version__,
+        "backend": jax.default_backend(),
+        "use_mupc": False,
+        "dropout_rate": 0.0,
+        "inference": {name: dict(solver.config) for name, solver in solvers.items()},
+    }
+    x_train, y_train, x_test, y_test = load_dataset(
+        args.dataset, cache_dir=args.data_dir
+    )
+    if args.epochs is not None:
+        del x_test, y_test
+        return run_training(
+            args, base, solvers, params, state_key, x_train, y_train, metadata
+        )
+    del x_train, y_train
     sample = np.random.default_rng(args.data_seed).choice(
         len(x_test), args.batch_size, replace=False
     )
@@ -349,68 +683,33 @@ def main():
     labels = jnp.asarray(y_test[sample])
     controls = jnp.roll(labels, 1, axis=-1)
     x, y = base.task_map["x"], base.task_map["y"]
-    clamps = {
-        x: jnp.concatenate((images, images)),
-        y: jnp.concatenate((labels, controls)),
-    }
-    initial = initialize_graph_state(
-        base, 2 * args.batch_size, state_key, clamps=clamps, params=params
-    )
-    layers = tuple(name for name in base.node_order if name not in clamps)
-    weighted_energy = base.nodes[y].node_info.energy
-
-    def bp_loss(params, targets):
-        state = compute_forward_pass(params, base, {"x": images}, state_key)
-        return weighted_energy.energy(
-            targets, state.nodes[y].z_mu, weighted_energy.config
-        ).sum()
-
-    bp_grad = jax.jit(jax.grad(bp_loss))
-    reference, control_reference = bp_grad(params, labels), bp_grad(params, controls)
+    layers = tuple(name for name in base.node_order if name not in (x, y))
+    bp = make_bp_reference(base)
+    reference = bp(params, {"x": images, "y": labels}, state_key)
+    control_reference = bp(params, {"x": images, "y": controls}, state_key)
     paired_reference = jax.tree.map(np.subtract, reference, control_reference)
 
     args.output_dir.mkdir(parents=True, exist_ok=False)
-    metadata = {
-        **vars(args),
-        "checkpoint": str(args.checkpoint) if args.checkpoint else None,
-        "output_dir": str(args.output_dir),
-        "patch_size": base.config["patch_size"],
-        "checkpoint_info": checkpoint_info,
-        "sample_test_indices": sample.tolist(),
-        "true_class_ids": np.asarray(labels.argmax(axis=-1)).tolist(),
-        "control_class_ids": np.asarray(controls.argmax(axis=-1)).tolist(),
-        "jax_version": jax.__version__,
-        "backend": jax.default_backend(),
-        "inference": {name: dict(solver.config) for name, solver in solvers.items()},
-    }
+    metadata.update(
+        sample_test_indices=sample.tolist(),
+        true_class_ids=np.asarray(labels.argmax(axis=-1)).tolist(),
+        control_class_ids=np.asarray(controls.argmax(axis=-1)).tolist(),
+    )
     (args.output_dir / "config.json").write_text(json.dumps(metadata, indent=2) + "\n")
     results, gradients = {}, {}
     with (args.output_dir / "trace.csv").open("w", newline="") as file:
         writer = csv.writer(file)
-        writer.writerow(
-            (
-                "method",
-                "steps_taken",
-                "factor",
-                *LAYER_METRICS,
-                "weighted_head_ce",
-                "weighted_control_head_ce",
-            )
-        )
+        writer.writerow(("method", *TRACE_COLUMNS))
         for method, solver in solvers.items():
             print(f"Tracing {METHOD_NAMES[method]} on {args.dataset}", flush=True)
             started = time.perf_counter()
             structure = base._replace(config={**base.config, "inference": solver})
-            run = jax.jit(
-                lambda params, st, data: trace_credit(params, st, data, structure)[2]
+            probe = make_credit_probe(structure)
+            series, ce, control_ce = map(
+                np.asarray, probe(params, images, labels, state_key)
             )
-            series, ce, control_ce = map(np.asarray, run(params, initial, clamps))
             results[method] = series
-            for index, factors in enumerate(series):
-                for name, values in zip(layers, factors):
-                    writer.writerow(
-                        (method, index, name, *values, ce[index], control_ce[index])
-                    )
+            write_trace(writer, (method,), layers, series, ce, control_ce)
             file.flush()
 
             def local_gradient(params, targets):
@@ -447,4 +746,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
