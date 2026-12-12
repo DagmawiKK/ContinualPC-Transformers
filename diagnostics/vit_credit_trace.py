@@ -4,6 +4,7 @@ Run from the repository root with `python -m diagnostics.vit_credit_trace --help
 Pass --epochs to trace selected batches during training. The optimizer's raw
 gradient is compared with feedforward BP on the same full batch and weights.
 Paired-label traces use a subset of the batch and leave the optimizer alone.
+Each epoch records validation and official test metrics on the same weights.
 Omit --epochs for a single frozen-weight probe on held-out images.
 """
 
@@ -307,25 +308,31 @@ def make_bp_reference(structure):
 
 
 def write_training_plot(path, histories, probes):
-    fig, axes = plt.subplots(2, 2, figsize=(11, 8), layout="constrained")
+    fig, axes = plt.subplots(3, 2, figsize=(12, 10), layout="constrained")
+    axes[0, 1].sharey(axes[0, 0])
+    axes[1, 1].sharey(axes[1, 0])
     for method, history in histories.items():
-        updates, ce, accuracy = zip(*history)
+        updates, val_accuracy, test_accuracy, val_ce, test_ce = zip(*history)
         label = METHOD_NAMES[method]
-        axes[0, 0].plot(updates, np.asarray(accuracy) * 100, "o-", label=label)
-        axes[0, 1].plot(updates, ce, "o-")
+        axes[0, 0].plot(updates, np.asarray(val_accuracy) * 100, "o-", label=label)
+        axes[0, 1].plot(updates, np.asarray(test_accuracy) * 100, "o-")
+        axes[1, 0].plot(updates, val_ce, "o-")
+        axes[1, 1].plot(updates, test_ce, "o-")
         if probes[method]:
             updates, error, incoming = zip(*probes[method])
-            axes[1, 0].plot(updates, np.asarray(error, dtype=float), ".-")
-            axes[1, 1].plot(updates, incoming, ".-")
+            axes[2, 0].plot(updates, np.asarray(error, dtype=float), ".-")
+            axes[2, 1].plot(updates, incoming, ".-")
 
-    axes[1, 0].axhline(1, color="#777", linestyle="--", linewidth=1)
-    axes[1, 0].set_yscale("symlog", linthresh=1)
-    axes[1, 1].set_yscale("symlog", linthresh=1e-10)
+    axes[2, 0].axhline(1, color="#777", linestyle="--", linewidth=1)
+    axes[2, 0].set_yscale("symlog", linthresh=1)
+    axes[2, 1].set_yscale("symlog", linthresh=1e-10)
     for ax, title in zip(
         axes.flat,
         (
             "Validation accuracy (%)",
+            "Test accuracy (%)",
             "Validation cross-entropy",
+            "Test cross-entropy",
             "Patch gradient relative error vs BP",
             "Peak incoming label-dependent RMS at patch embedding",
         ),
@@ -339,8 +346,9 @@ def write_training_plot(path, histories, probes):
 
 
 def run_training(
-    args, base, solvers, initial_params, state_key, images, labels, metadata
+    args, base, solvers, initial_params, state_key, train_data, test_data, metadata
 ):
+    images, labels = train_data
     order = np.random.default_rng(args.data_seed).permutation(len(images))
     validation_indices = order[: args.validation_size]
     train_indices = order[args.validation_size :][: args.train_size]
@@ -357,6 +365,9 @@ def run_training(
         trace_examples_per_batch=probe_size,
         validation_source="held_out_training_split",
         validation_readout="feedforward",
+        test_source="official_test_split",
+        test_readout="feedforward",
+        test_examples=len(test_data[0]),
     )
     args.output_dir.mkdir(parents=True, exist_ok=False)
     (args.output_dir / "config.json").write_text(json.dumps(metadata, indent=2) + "\n")
@@ -373,6 +384,12 @@ def run_training(
         shuffle=False,
         drop_last=False,
     )
+    test_loader = ImageClassificationLoader(
+        *test_data,
+        batch_size=max(args.batch_size, 128),
+        shuffle=False,
+        drop_last=False,
+    )
     x, y = base.task_map["x"], base.task_map["y"]
     layers = tuple(name for name in base.node_order if name not in (x, y))
     bp = make_bp_reference(base)
@@ -386,11 +403,11 @@ def run_training(
     def evaluate_batch(params, batch):
         return eval_step_backprop(params, batch, base, state_key)
 
-    def validate(params):
+    def evaluate(params, loader):
         ce_sum = correct_sum = count_sum = 0
-        for x_valid, y_valid in valid_loader:
+        for x_eval, y_eval in loader:
             ce, correct, count = evaluate_batch(
-                params, {"x": jnp.asarray(x_valid), "y": jnp.asarray(y_valid)}
+                params, {"x": jnp.asarray(x_eval), "y": jnp.asarray(y_eval)}
             )
             count = int(count)
             ce_sum += float(ce) * count
@@ -423,7 +440,7 @@ def run_training(
             )
             return candidate, new_opt_state, energy, gradient, finite
 
-        def record_validation(epoch, mean_energy):
+        def record_evaluation(epoch, mean_energy):
             nonlocal best
             checkpoint = {
                 "params": jax.device_get(params),
@@ -434,25 +451,42 @@ def run_training(
                 "config": metadata,
             }
             save_checkpoint_atomic(args.output_dir / f"{method}_last.pkl", checkpoint)
-            ce, accuracy = validate(params)
-            status = "ok" if math.isfinite(ce) else "nonfinite_validation"
-            metrics_writer.writerow(
-                (method, epoch, updates, mean_energy, ce, accuracy, status)
-            )
-            metrics_file.flush()
-            history.append((updates, ce, accuracy))
-            if math.isfinite(ce) and (accuracy, -ce) > best:
-                best = accuracy, -ce
+            val_ce, val_accuracy = evaluate(params, valid_loader)
+            if math.isfinite(val_ce) and (val_accuracy, -val_ce) > best:
+                best = val_accuracy, -val_ce
                 save_checkpoint_atomic(
                     args.output_dir / f"{method}_best.pkl", checkpoint
                 )
+            test_ce, test_accuracy = evaluate(params, test_loader)
+            status = "ok"
+            if not math.isfinite(val_ce):
+                status = "nonfinite_validation"
+            elif not math.isfinite(test_ce):
+                status = "nonfinite_test"
+            metrics_writer.writerow(
+                (
+                    method,
+                    epoch,
+                    updates,
+                    mean_energy,
+                    val_accuracy,
+                    test_accuracy,
+                    val_ce,
+                    test_ce,
+                    status,
+                )
+            )
+            metrics_file.flush()
+            history.append((updates, val_accuracy, test_accuracy, val_ce, test_ce))
             print(
                 f"{METHOD_NAMES[method]} | epoch {epoch}/{args.epochs} | "
-                f"validation CE {ce:.4f} | accuracy {accuracy:.2%}",
+                f"validation accuracy {val_accuracy:.2%} | "
+                f"test accuracy {test_accuracy:.2%} | "
+                f"validation CE {val_ce:.4f} | test CE {test_ce:.4f}",
                 flush=True,
             )
 
-        record_validation(0, None)
+        record_evaluation(0, None)
         for epoch in range(1, args.epochs + 1):
             energy_sum = 0.0
             for batch_index, (x_batch, y_batch) in enumerate(loader, start=1):
@@ -512,7 +546,10 @@ def run_training(
                         },
                     )
                     metrics_writer.writerow(
-                        (method, epoch, updates, energy, None, None, "nonfinite_attempt")
+                        (
+                            method, epoch, updates, energy,
+                            None, None, None, None, "nonfinite_attempt",
+                        )
                     )
                     metrics_file.flush()
                     print(
@@ -523,7 +560,7 @@ def run_training(
                 params, opt_state = candidate, new_opt_state
                 updates += 1
                 energy_sum += energy
-            record_validation(epoch, energy_sum / len(loader))
+            record_evaluation(epoch, energy_sum / len(loader))
         return True
 
     with (
@@ -539,7 +576,8 @@ def run_training(
         csv.writer(metrics_file).writerow(
             (
                 "method", "epoch", "updates_completed", "solver_energy",
-                "validation_ce", "validation_accuracy", "status",
+                "validation_accuracy", "test_accuracy", "validation_ce", "test_ce",
+                "status",
             )
         )
         for method, solver in solvers.items():
@@ -671,9 +709,15 @@ def main():
         args.dataset, cache_dir=args.data_dir
     )
     if args.epochs is not None:
-        del x_test, y_test
         return run_training(
-            args, base, solvers, params, state_key, x_train, y_train, metadata
+            args,
+            base,
+            solvers,
+            params,
+            state_key,
+            (x_train, y_train),
+            (x_test, y_test),
+            metadata,
         )
     del x_train, y_train
     sample = np.random.default_rng(args.data_seed).choice(
