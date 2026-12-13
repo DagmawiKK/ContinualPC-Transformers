@@ -218,11 +218,16 @@ def train_step(
     return params, opt_state, energy, final_state
 
 
-def _train_step_with_gradients(params, opt_state, batch, structure, optimizer, rng_key):
-    """Run the single-device update and expose the raw gradients used by Optax."""
+def _train_step_with_gradients(
+    params, opt_state, batch, structure, optimizer, rng_key, *, average_batch=False
+):
+    """Run the single-device update and expose the gradients passed to Optax."""
     grads, energy, final_state = get_graph_param_gradient(
         params, batch, structure, rng_key
     )
+    if average_batch:
+        batch_size = next(iter(batch.values())).shape[0]
+        grads = jax.tree.map(lambda grad: grad / batch_size, grads)
 
     # Update parameters using optimizer
     updates, opt_state = optimizer.update(grads, opt_state, params)
