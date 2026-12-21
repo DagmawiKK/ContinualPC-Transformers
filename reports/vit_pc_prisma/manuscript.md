@@ -1,173 +1,124 @@
-# Local credit assignment in vision transformers trained with predictive coding
+# Can predictive coding restore corrupted patch representations in vision transformers?
 
-*A scoping review of evidence from 2020–2026 and implications for FabricPC*
+*ViTPC · A scoping review of local learning, visual feedback and image robustness, 2020–2026*
 
 ## Abstract
 
-**Objective.** We asked whether published work demonstrates local predictive coding (PC) updates to both patch embeddings and attention weights in a vision transformer (ViT), and what evidence supports using augmented Lagrangian predictive coding (PC-ALM) for that purpose.
+**Objective.** Can an end-to-end predictively coded Vision Transformer use local prediction errors and iterative inference to recover representations affected by corrupted visual patches?
 
-**Methods.** We mapped records indexed by OpenAlex from 1 January 2020 through 21 December 2026. Six queries covered vision transformers, predictive coding, local learning, and credit assignment. Targeted publisher and proceedings searches supplemented the database search. We classified evidence by architecture, learning rule, and the extent of source verification. We used narrative synthesis because the studies measured different outcomes.
+**Methods.** We combined a search for locally trained vision transformers with a targeted extension on predictive feedback, visual robustness, occlusion and energy-based completion. Fourteen OpenAlex queries produced 941 hits and 828 distinct identifiers. The resulting evidence map contains 57 records. We checked additional primary sources through proceedings, journal and preprint searches. We distinguished what each system learns, which information is supplied during inference, and whether it measures recovery of the original image's features.
 
-**Results.** The searches yielded 676 records and 624 distinct OpenAlex identifiers. We selected 43 records for a targeted evidence map. Three concerned visual transformer candidates, five focused on transformer learning, and 35 addressed related mechanisms or controls. NeuroViT incorporated predictive feedback into a ViT, but the available abstract left the backbone learning rule unresolved. PC studies demonstrated transformer learning on language tasks. In a separate ResNet-18 comparison, PC-ALM improved CIFAR-10 test accuracy by 18.25 percentage points over standard PC and remained 16.26 points below backpropagation (BP).
+**Results.** Predictive feedback in convolutional networks has reduced the distance between noisy and clean representations over successive iterations. Energy-based transformers have reconstructed masked patches. Visual transformers have also estimated patch reliability from disagreement with context and recovered occluded features. We found no verified demonstration combining local predictive coding throughout a ViT classifier with blind, fixed-weight restoration of its damaged patch states and a test of their contribution to recognition. The training rule of the closest named ViT candidate remains unresolved.
 
-**Conclusion.** The mapped evidence leaves open whether a fixed number of local inference steps can deliver useful credit to both patch and attention weights in a ViT. A decisive comparison should isolate the multiplier, measure the direction of parameter updates throughout training, and test whether early features contribute to held-out performance.
+**Interpretation.** The critical test is whether local inference restores image-specific evidence that the classifier uses. Accuracy alone cannot distinguish this mechanism from ignoring suspicious tokens. The literature supports testing this question and supplies several strong alternatives against which to evaluate it.
 
-## 1. Introduction
+## 1. Research question
 
-A [vision transformer](https://arxiv.org/abs/2010.11929) divides an image into patches, projects them into tokens, adds positional information, and repeatedly mixes information across tokens through attention. A classifier reads the resulting representation. An improvement in classification can arise from a better readout even when the initial patch projection changes little. This makes the patch projection a particularly informative place to study how the label influences learning.
+A damaged image patch can affect both its own token and the other tokens that attend to it. [Guo et al., CVPR 2023](https://ieeexplore.ieee.org/document/10204027/) show that selected patch corruptions can disrupt self-attention. A [related ICCV study](https://openaccess.thecvf.com/content/ICCV2023/papers/Guo_Robustifying_Token_Attention_for_Vision_Transformers_ICCV_2023_paper.pdf) links sensitivity to concentration on a few tokens. A classifier can become more robust by relying on other evidence. Whether it can recover the representation of the damaged region is a separate question.
 
-In predictive coding, an internal activity can move during inference. Its discrepancy from a local prediction contributes to a weight update. In a deep graph, a classification error must influence several intermediate activities before it can change the earliest weights. Residual connections complicate the interpretation. A message can travel through an identity connection while providing little information to the attention parameters in the parallel branch [P11, P22].
+We use **ViTPC** as a working name for a proposed model. The review asks three subsidiary questions.
 
-The literature uses *predictive coding* for several distinct operations. A model may compress predictable patches, forecast future frames, refine activations through feedback, or learn weights by minimizing local prediction errors. Only the last use directly addresses the training question. We therefore ask three questions.
+1. Which components of a visual transformer have been trained by local predictive coding (PC)?
+2. What evidence shows that iterative inference recovers visual features when the model receives an incomplete or misleading observation?
+3. Which experiments distinguish specific recovery from attention suppression, generic smoothing, stronger augmentation or extra computation?
 
-1. Which visual transformers demonstrate iterative PC inference and local updates to the patch projection and attention weights?
-2. What do transformer and residual-network experiments establish about credit assignment under finite inference budgets?
-3. Which comparisons can distinguish a multiplier effect from changes in scaling, update order, or computation?
-
-Paper identifiers P01–P43 refer to the [annotated bibliography](README.md#annotated-reading-list). The [evidence table](papers.csv) links each record to its source and marks the level of access.
+We treat a single image with undisclosed corruption locations as the primary task. Providing a mask gives a useful upper-information comparison. It removes the need to identify unreliable observations, which is part of the blind task.
 
 ## 2. Methods
 
-### 2.1 Review design and eligibility
+### Scope and evidence criteria
 
-We used the [PRISMA 2020 flow framework](https://www.prisma-statement.org/prisma-2020-flow-diagram) to report record counts and the [PRISMA extension for scoping reviews](https://www.prisma-statement.org/scoping) to organize the questions, selection process, and synthesis. This is a retrospective account of a targeted evidence map. No protocol was registered.
+We used [PRISMA 2020](https://www.prisma-statement.org/prisma-2020) for selection reporting and [PRISMA-ScR](https://www.prisma-statement.org/scoping) to organize this scoping review. The original question concerned local ViT training. We expanded it after reviewing the first sample, so the extension is exploratory. No protocol was preregistered.
 
-Direct evidence required a transformer operating on visual patches, iterative correction of internal states by prediction errors, and evidence that local error signals train both the patch and attention projections. We defined locality at the factor boundary. A factor can compute a derivative through its own operations using its inputs, parameters, and incoming messages. Differentiating the classification loss through a chain of transformer blocks would violate this definition. Attention can mix information across tokens within one factor, so factor locality alone establishes no claim about synaptic locality.
+We sought evidence along five dimensions. A direct demonstration would document all five in the same system.
 
-We retained related studies when they informed the architecture, inference dynamics, credit measurement, or interpretation of a comparator. We also kept close keyword matches to show why feedback, compression, or forecasting alone cannot establish the learning rule. We allowed preprints, conference papers, and journal articles. A record could inform more than one question but received one primary topic for counting.
+| Dimension | Evidence sought |
+|---|---|
+| Architecture | An image classifier learns patch projections and uses transformer attention. |
+| Learning | Local PC errors update the trainable patch, attention, MLP and classifier factors. Any learned feedback path discloses its update rule. |
+| Inference | Repeated updates revise hidden states with weights fixed, using only the damaged image and internal predictions. |
+| Recovery | Paired clean and corrupted images allow a comparison of corresponding hidden states at damaged locations before and after inference. |
+| Functional value | Restored states improve recognition beyond discarding suspect tokens or spending the same computation elsewhere. |
 
-### 2.2 Sources and search strategy
+We use **factor-local** to mean that an update may differentiate the operations within a declared factor, with other factors' states held fixed. Global self-attention still connects spatial positions. Factor-local credit assignment therefore does not establish spatial or synaptic locality. This distinction matters for [P07](https://arxiv.org/pdf/2602.07697), which explicitly discusses the all-token interactions of attention.
 
-We searched OpenAlex on 21 December 2026. The [search log](searches.csv) contains the filters, dates, API URLs and pagination. We also checked selected papers through arXiv, OpenReview, conference proceedings and publisher records, including MIT Press, PLOS and Nature. The [supplementary log](direct-evidence.md#supplementary-search-log) describes targeted discovery. These checks informed interpretation and supplied context outside the numbered corpus. We did not add ranked web results to the OpenAlex denominator.
+Adjacent studies were retained when they supplied a mechanism, measurement, or comparator. We distinguished contrastive predictive coding, prediction of masked content, equilibrium propagation, test-time parameter adaptation, and local PC training. These approaches can solve similar tasks through different learning rules.
 
-| Search | Scope | Hits | Records in map |
-|---|---|---:|---:|
-| Q1 | Predictive coding and ViT terms in titles or abstracts | 7 | 2 |
-| Q2 | Predictive coding and transformers or self-attention | 164 | 7 |
-| Q3 | Predictive coding and deep learning, credit assignment or PC networks | 263 | 39 |
-| Q4 | Predictive coding, visual processing and neural networks | 60 | 4 |
-| Q5 | Predictive coding networks and ViT terms in indexed full text | 182 | 0 |
-| Q6 | Alternative PC terms, vision transformers and local training | 0 | 0 |
+### Search and selection
 
-The last column counts membership in each query. A single record can occur in several rows. Q3 supplied 39 of the 43 mapped records, showing how strongly the final sample reflects the broader PC literature.
+We searched 1 January 2020 through 21 December 2026 in OpenAlex on 21 December 2026. The original [Q1–Q6 search](searches.csv) covered predictive coding, local learning and transformers, including an indexed full-text query. The extension used [Q7–Q14 title and abstract filters](refinement-searches.csv). The linked logs give exact Boolean filters, API requests and per-query counts.
 
-### 2.3 Selection and data collection
+| Extension | Concepts | Hits |
+|---|---|---:|
+| Q7 | PC and visual transformer variants, including Swin | 9 |
+| Q8 | PC and visual occlusion, noise, denoising or attacks | 21 |
+| Q9 | ViT and corrupted or occluded patches or tokens | 13 |
+| Q10 | ViT and feedback, predictive processing or energy minimization | 12 |
+| Q11 | ViT, degradation and feature recovery or test-time refinement | 3 |
+| Q12 | Energy transformers and completion or associative memory | 13 |
+| Q13 | Transformers and visual occlusion, patch or token recovery | 20 |
+| Q14 | Predictive coding or processing with attention and robustness terms | 174 |
 
-We merged repeat OpenAlex identifiers, used automated keyword tags and selected records for targeted review. We recorded title, authors, year, indexed venue, source links, access level, topic and an interpretive note. For the closest candidates we checked architecture, task, learning rule, and what the experiment actually measured. PDF searches included *vision transformer*, *ViT*, and *patch embedding*. We inspected relevant passages, tables and appendices where available. The process did not include independent duplicate screening or a complete eligibility assessment of every report.
-
-**Figure 1. Record selection and source access**
+**Figure 1. Selection flow for the two linked searches**
 
 ~~~mermaid
 flowchart TD
-    A["OpenAlex hits across six searches · 676"] --> B["Unique OpenAlex IDs · 624"]
-    A --> C["Repeated IDs removed · 52"]
-    B --> D["Selected for evidence map · 43"]
-    B --> E["Outside targeted map · 581"]
-    D --> F["PDF searched · 33"]
-    D --> G["Publisher methods checked · 1"]
-    D --> H["Abstract-level assessment · 9"]
+    A["Original search · 676 hits"] --> B["624 distinct IDs"]
+    C["Extension · 265 hits"] --> D["255 distinct IDs"]
+    B --> E["Union · 828 IDs after 51 shared IDs"]
+    D --> E
+    E --> F["57 mapped records"]
+    E --> G["771 outside the targeted sample"]
+    F --> H["43 original records"]
+    F --> I["14 additions · 11 new IDs and 3 reconsidered"]
 ~~~
 
-The 581 records outside the map comprise 329 outside the targeted shortlist, 139 other PC titles, 55 unresolved title-only records, 36 contrastive PC tags, 18 other vision keyword matches, and four individual cases concerning weather, a broad synthesis, segmentation, and diffusion. These are [screening tags](screening.csv). The 55 unresolved titles and the separate weather record without an abstract illustrate the limits of this screening. The flow counts records. Distinct records can describe overlapping studies or publication versions.
+The [first ledger](screening.csv) records automated tags and targeted selection. In the [extension ledger](refinement-screening.csv), five records were already mapped, 14 were added, and 236 remained outside the focused sample, including 38 with title-only information. Three additions had appeared in the original search and became relevant under the expanded question. We deduplicated database IDs. A distinct ID does not guarantee an independent experiment.
 
-### 2.4 Synthesis
+We extracted the training rule, input information, state or parameter changes, and outcome where available. The original 43 records included 33 PDF searches, one publisher methods check and nine abstract-level assessments. The 14 additions include three PDF methods checks and eleven abstract-level entries. Metadata and individual access levels appear in [P01–P43](papers.csv) and [R01–R14](refinement-papers.csv). Additional targeted checks sometimes extended beyond the access recorded at initial selection.
 
-We grouped findings by the mechanism being tested. We preserved reported endpoints, evaluation splits, and training budgets when quoting quantitative results. Percentage-point differences use subtraction of reported means. No estimate combines results across studies. We did not conduct a formal risk-of-bias or certainty assessment. Source access describes what we could verify, independently of study quality.
+We separately followed ranked web leads and checked primary sources. [Training](direct-evidence.md), [visual feedback](feedback-evidence.md) and [transformer repair](repair-evidence.md) notes document these searches. ORFormer and the Convergent Energy Transformer are important supplementary comparisons outside the numbered database sample. We did not pool outcomes or calculate an overall treatment effect because training supervision, tasks, damage and metrics differ.
 
-## 3. Results
+## 3. Findings
 
-### 3.1 Visual transformer candidates
+### 3.1 The closest training precedents
 
-The narrow title and abstract query returned seven records. Three concerned contrastive predictive coding, one concerned weather forecasting, and one was a broad synthesis. The two remaining records were NeuroViT and PixelPrune. A broader search identified NeuralVisionNet.
+[NeuroViT, P01](https://doi.org/10.1109/ICIMCIS68501.2025.11326933) adds predictive feedback to ViT-Base/16 for retinal classification. Its abstract reports 94.67% accuracy and 94.91% for an ablation involving both saliency and feedback. This comparison cannot isolate feedback. The abstract does not give the equations needed to establish local backbone training or recovery trajectories under controlled damage. [PixelPrune, P02](https://arxiv.org/abs/2604.00886) removes redundant patches before encoding. [NeuralVisionNet, P03](https://doi.org/10.3389/fncom.2026.1781080) uses visual features for probabilistic anticipation. Neither operation by itself establishes PC learning of visual attention.
 
-| Candidate | Role of prediction | Evidence for local ViT learning |
+Transformer PC learning has precedents in [language modeling, P05](https://arxiv.org/pdf/2211.03481), [incremental PC, P06](https://arxiv.org/pdf/2212.00720) and [gradient-alignment experiments, P07](https://arxiv.org/pdf/2602.07697#page=8). The [PC-ALM paper, P09](https://arxiv.org/pdf/2605.31022v2#page=24) reports 74.18% versus 55.93% standard PC accuracy on CIFAR-10 using ResNet-18. These findings concern learning. A multiplier that helps a label reach early weights during training does not supply a missing visual observation at test time. The [training review](training-review.md) details the evidence for credit transport.
+
+### 3.2 Visual refinement already has direct precedents
+
+**Hidden-state recovery under noise.** [Predify, P41, Figure 2d](https://proceedings.neurips.cc/paper_files/paper/2021/file/75c58d36157505a600e0695ed0b3a22d-Paper.pdf) compared representations from clean and noisy versions of ImageNet images at successive timesteps. Normalized correlation distance decreased across encoders in VGG16 and EfficientNetB0. Feedforward weights were frozen during feedback training. This is direct prior art for measuring iterative recovery. [Alamia et al., P42](https://doi.org/10.1016/j.neunet.2022.10.020) also report stronger reliance on feedback with increasing noise, particularly in lower layers of deeper convolutional models.
+
+**Recovery from partial evidence.** [R02, Figure 8](https://www.frontiersin.org/journals/computational-neuroscience/articles/10.3389/fncom.2023.1207361/full) measured the reconstruction error inside occluded regions in moving-digit sequences using a generative hierarchy trained by local prediction errors. [ProcNet, R01](https://arxiv.org/pdf/2310.18009) studied transient occlusion in pose estimation and segmentation with convolutional recurrence and backpropagation. Temporal context can supply information missing from one frame. [PC graphs, P23](https://arxiv.org/pdf/2201.13180) also show that observed pixels can constrain missing ones. These designs motivate a single-image test with a separate known-mask condition.
+
+**Energy-based patch completion.** [Energy Transformer, R04, Figure 3](https://arxiv.org/pdf/2302.07253) shows ImageNet reconstructions after 12 iterations with 50% of patch tokens explicitly masked. [Høier et al., ICLR 2026 workshop](https://openreview.net/pdf?id=Qrfml76eWJ) report training a convergent variant by equilibrium propagation for masked image completion. This is a close precedent for energy-based visual inference with local learning. Its abstract establishes a different learning rule and a masked completion task. An image reconstruction can be plausible without restoring the particular hidden state used by a classifier.
+
+### 3.3 The strongest transformer alternatives
+
+| Comparator | Demonstrated mechanism | Question it forces ViTPC to answer |
 |---|---|---|
-| [NeuroViT, P01](https://doi.org/10.1109/ICIMCIS68501.2025.11326933) | Feedback within a ViT-Base/16 retinal classifier | Unresolved. The abstract describes the module but omits the parameter update path. |
-| [PixelPrune, P02](https://arxiv.org/abs/2604.00886) | Predictable patches are removed before visual encoding | The reported operation changes the token stream. It does not demonstrate local updates to the encoder. |
-| [NeuralVisionNet, P03](https://doi.org/10.3389/fncom.2026.1781080) | Video Swin features support probabilistic visual anticipation | The described forecasting objective leaves local training of patch and attention projections unestablished. |
+| [RSPC, R03](https://ieeexplore.ieee.org/document/10204027/) | Learns challenging patch corruptions and aligns clean and corrupted intermediate ViT features during training. | Does inference add recovery beyond a strong first pass trained for invariance? |
+| [ORFormer, Fig. 3 and Eq. 8](https://arxiv.org/pdf/2412.13174) | Compares each patch with a context messenger, estimates occlusion, gates suspect sources and recovers features for facial landmarks. | Do repeated PC corrections outperform one learned context-based recovery pass? |
+| [RCFormer, R05](https://doi.org/10.5244/c.40.235) | Uses visibility-aware context, gating and spatial residual correction for landmark recovery. | Does error-driven refinement improve on a reliability-aware correction mechanism? |
+| [PhiJEPA, R06](https://arxiv.org/abs/2611.27516) | Predicts hidden tokens from degraded context and maps predictions to clean teacher tokens. | How much benefit requires paired clean targets or a teacher during training? |
+| [Test-Time Training with Masked Autoencoders](https://arxiv.org/abs/2209.07522) | Adapts parameters using a self-supervised test-image loss. | Can revising states alone recover features with unchanged parameters? |
 
-NeuroViT reports 94.67% accuracy for four retinal classes and 94.91% in an ablation involving saliency guidance and predictive feedback. The 0.24-point difference cannot identify the independent effect of feedback. More importantly, neither accuracy establishes how the backbone learned. The required evidence is a training equation or implementation tracing the parameter update back to the local error.
+Additional records cover adversarial purification and defense [R07–R09], recovery for person and vehicle identification and facial expression recognition [R10–R12], energy-based reconstruction [R13] and robot detection [R14]. See the [annotated extension](README.md#added-readings-on-robustness). They highlight differences in output task and auxiliary information. A gain against random patch noise does not establish robustness to adaptive adversarial perturbations.
 
-### 3.2 What transfers from transformer studies?
+## 4. Interpretation
 
-The five transformer learning records [P04–P08] span different mechanisms. A related graph study [P24](https://arxiv.org/pdf/2103.04689) tested a single transformer layer on randomly generated inputs. This provides a precedent for checking derivatives before studying image classification.
+**The proposed contribution is a test of a mechanism.** Existing work already supports contextual patch prediction, error-dependent reliability, recurrent restoration and local learning in related settings. The unresolved question is whether a locally PC-trained visual classifier can use its own inference dynamics to restore image-specific representations at unknown damaged locations, and whether the classifier benefits from those restored states.
 
-[Pinchetti and colleagues, P05, Figure 7](https://arxiv.org/pdf/2211.03481#page=8) reported mean test perplexities of 590.08 for conventional PC, 175.90 for distribution-aware PC, and 162.64 for BP over ten seeds. Lower perplexity indicates better language prediction. The comparison motivates studying how a normalized attention distribution is modeled. Differences in tuning and repeated weight updates leave the size of the independent distributional effect uncertain.
+The comparison must separate prevention, suppression and recovery. A model trained to ignore noise can begin close to the clean representation. A token gate can prevent contamination elsewhere without reconstructing anything. A recurrent model can move towards a generic class prototype and still lose image-specific information. Each can raise accuracy. Only paired feature trajectories, specificity checks and interventions on recovered states can distinguish these explanations.
 
-Incremental PC [P06] changed when parameters were updated and included BERT-style language models. [Innocenti and colleagues, P07, Figure 4](https://arxiv.org/pdf/2602.07697#page=8) measured agreement between PC and BP gradients during training of a 12-block, eight-head transformer on Tiny Shakespeare. Circular PC [P08] repeatedly applied a causal transformer block. These studies distinguish three quantities that can otherwise be confused in reports of depth — the number of parameterized blocks, the number of times a block executes, and the number of inference steps.
+A discriminative PC model initialized at its own forward predictions may have zero hidden error with an unclamped output. Repeating this computation alone supplies no evidence about corruption. A candidate extension learns an independent contextual prediction of a patch from other observations. The [gap analysis](gap-analysis.md) specifies how to test that extension, its locality, and the risk of self-copying.
 
-The [stage-boundary PC-ALM preprint, P04](https://doi.org/10.21203/rs.3.rs-11059245/v2) is especially relevant. Its abstract describes an exploratory 12-layer transformer comparison with three inference rounds. It reports a relative validation-loss gap of +0.142% versus BP at 2.78 times the serial training time. Penalty-only inference retained much of the benefit. The granularity of the stages matters because a large stage can perform substantial internal differentiation. The result motivates an explicit local-boundary audit and a matched penalty-only control.
+## 5. Limitations
 
-### 3.3 Credit transport in residual networks
+OpenAlex was the only enumerated database. Query Q14 was broad enough to retrieve unrelated uses of predictive processing. The sample was selected through keyword and targeted relevance checks, without independent duplicate screening, complete full-text adjudication or a formal bias assessment. Several close comparisons rely on abstracts. The search cannot establish priority or the absence of another implementation. Before a priority claim, resolve NeuroViT's training and inference methods, check full workshop and preprint versions, follow forward and backward citations, and repeat screening in additional databases. The proposed ViTPC recovery experiment has yet to be run.
 
-Of the remaining 35 records, 13 concern transport and scaling [P09–P21], 13 concern locality and inference theory [P22–P34], and nine concern vision and alternative dynamics [P35–P43].
+## 6. Conclusion
 
-[Seely and Gould, P09, version 2, Table 2](https://arxiv.org/pdf/2605.31022v2#page=24) provide the closest quantitative comparison of the two solvers on natural images. The backbone was ResNet-18. Values below are percentages, with standard deviation across seeds.
-
-| Outcome | Standard PC | PC-ALM | BP | ALM minus PC |
-|---|---:|---:|---:|---:|
-| CIFAR-10 test, mean over epochs 46–50, three seeds | 55.93 ± 1.85 | 74.18 ± 0.71 | 90.44 ± 0.28 | +18.25 pp |
-| Tiny ImageNet validation top-1, epoch 50, five seeds | 12.00 ± 0.95 | 19.72 ± 0.33 | 44.93 ± 0.19 | +7.72 pp |
-
-The gains show that a multiplier can improve an existing PC training procedure on a residual convolutional model. Appendix H also reports sensitivity to displaced initialization. Appendix I limits the convergence argument to linear networks without biases and leaves attention architectures open. The nonlinear ViT question therefore remains empirical.
-
-Several other mechanisms can change early updates. Scaling affects the stability of deep PC networks [P10, P18]. Residual shortcuts can transport error faster than the parameterized branch [P11]. Boundary-first inference changed CIFAR-10 MLP accuracy by 9.77 percentage points in one standard-parameterization comparison [P12]. Meta-PCN uses frozen prediction and feedback operators [P13]. These mechanisms can all change gradient magnitudes while answering different questions about locality and computation.
-
-## 4. Discussion
-
-### 4.1 Why residual energy alone cannot identify learning
-
-Consider one factor with prediction $f_θ(x)$, activity $h$, and signed residual $r=h-f_θ(x)$. Let $C(h)$ represent the downstream cost. With scalar precision $ρ>0$, the augmented objective is
-
-$$
-L(h,λ,θ)=C(h)+λ^T r+\frac{ρ}{2}\lVert r\rVert^2.
-$$
-
-Holding the current activities and multiplier fixed during the local parameter update gives
-
-$$
-\nabla_θ L=-J_θ f_θ(x)^T(λ+ρr).
-$$
-
-Here the Jacobian describes how that factor’s prediction changes with its own parameters. Setting the multiplier to zero recovers the quadratic penalty signal. In the augmented method the update $λ_{t+1}=λ_t+αr_{t+1}$ accumulates signed discrepancies within inference [P09].
-
-This distinction matters even in one dimension. Let $x=1$, $f_θ(x)=θx$, $θ=2$, $C(h)=(h-3)^2/2$, and $ρ=1$. For standard PC the derivative with respect to activity is $(h-3)+(h-2)$. It vanishes at $h=2.5$, where the local weight gradient is $-0.5$. At the augmented stationary solution $h=2$ and $λ=1$, the derivative is $-1+1+0=0$. The residual energy is zero, yet the weight gradient is $-1$. A plot of energy alone would hide that signal.
-
-This example separates two questions. A nonzero residual at a standard PC equilibrium is consistent with its objective. Whether a label-dependent signal arrives at an early layer within a short inference budget is a separate dynamical question. A multiplier initialized to zero cannot accumulate a supervised signal before any label-dependent mismatch reaches its factor.
-
-### 4.2 What would establish useful early-layer credit?
-
-A nonzero update establishes activity in the learning rule. Its direction, size and functional effect require separate measurements. A high cosine with BP can coexist with a negligible norm. A large norm can point in a harmful direction. An aggregate gradient at a residual addition can conceal a weak attention branch. The literature on graph inference, equilibrium assumptions and divergence [P22–P29] motivates reporting all three measurements at individual parameter groups.
-
-The proposed experiment below uses BP as a reference on identical weights and inputs. BP agreement measures correspondence to a particular supervised objective. A local method may learn useful features through a different trajectory, so image accuracy and representation controls remain necessary.
-
-### 4.3 Implications for a FabricPC experiment
-
-The following design is a proposal derived from the review. The [companion gap analysis](gap-analysis.md) compares these questions with exploratory FabricPC results and ranks the remaining experiments. No FabricPC training results enter the literature counts.
-
-| Question | Matched comparison | Primary observation |
-|---|---|---|
-| Does the multiplier help? | Standard PC, PC-ALM with zero dual rate and zero initial multiplier, full PC-ALM, BP | Check that the two penalty-only paths agree before assessing the multiplier. |
-| Does credit reach attention? | Separate patch projection, query, key, value, attention output, MLP and readout parameters | First signal arrival, zero-gradient frequency, relative norm and directional agreement with BP. |
-| Is the result specific to the budget? | Vary block depth and inference rounds. Match factor evaluations, then compare elapsed time. | Accuracy and agreement as functions of compute and graph distance. |
-| Do early changes help classification? | Frozen patch projection, trained projection, post-training reset and a separately fitted linear probe | Held-out accuracy, feature separability and sensitivity to disrupting learned representations. |
-
-Start with MNIST to check numerical behavior and use CIFAR-10 for the main comparison. Pair initialization and minibatch order across at least five training seeds. Match activity normalization, update order, optimizer, loss weights, inference budget, gradient averaging and clipping for the mechanism comparison. Give each method the same tuning budget in a separate practical comparison.
-
-At fixed training checkpoints, evaluate the PC and BP gradients on the same batch at the same parameters. Keep diagnostic BP gradients out of the PC optimizer. Record the gradient before clipping and the realized optimizer step. Define a numerical threshold before analysis, report the proportion below it, and leave cosine undefined when either vector vanishes. Summarize measurements by seed before estimating uncertainty. Repeated batches from one training run are dependent observations.
-
-Use validation data for model selection. Evaluate locked settings on held-out data and report unsuccessful runs alongside completed ones. If the multiplier improves signal arrival alone, the finding concerns transport. An improvement in alignment concerns direction. Claims about generalization require an improvement on held-out images.
-
-### 4.4 Limitations
-
-OpenAlex was the only database with an enumerated retrieval set. The supplemental searches were selective. The broad PC query dominated the sample, and the indexed full-text query yielded no selected records. Keyword filtering may have missed relevant methods described under different terminology or confined to an appendix. Nine records relied on abstracts, including the closest visual candidate and the stage-boundary preprint. Neither source can settle the precise boundaries of differentiation. The record counts describe this search and cannot estimate the prevalence of local training across all ViTs.
-
-Before asserting priority, the highest-value checks are to obtain the full NeuroViT and stage-boundary methods, resolve title-only candidates, follow citations in both directions, and independently repeat screening in additional bibliographic databases. A second reviewer should verify study versions and adjudicate ambiguous learning rules.
-
-## 5. Conclusion
-
-The reviewed literature establishes that predictive coding can train transformer models in language settings and that PC-ALM can improve image classification in residual convolutional networks. The available visual transformer evidence leaves the update path through patch and attention projections unresolved. The clearest contribution for FabricPC would be a controlled demonstration of where label-dependent credit arrives, how the multiplier changes it, and whether those changes improve image classification at a stated computational cost.
-
-## References and supporting data
-
-The [annotated bibliography](README.md#annotated-reading-list) lists all 43 records in citation order. The same identifiers appear in the [evidence table](papers.csv) and [BibTeX library](papers.bib) with the prefix FabricPC. The [search log](searches.csv), [record ledger](screening.csv), and [source checks](direct-evidence.md) document the selection process. The original ViT paper and reporting guidelines linked in the text are contextual references outside the 43-record count.
+The literature supports testing local predictive refinement in vision transformers. The strongest evidence would be recovery of the correct damaged patch features with limited drift elsewhere, followed by a demonstrable contribution of those recovered states to recognition. If the model succeeds only when given a mask, the finding concerns completion. If it improves recognition by downweighting unreliable tokens, the finding concerns robust attention. Each outcome answers a different question.

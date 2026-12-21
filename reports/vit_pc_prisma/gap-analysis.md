@@ -1,112 +1,117 @@
-# Where does credit become useful in a vision transformer?
+# ViTPC research gap: recovering visual evidence during inference
 
-**Gap analysis for FabricPC** · Companion to the [scoping review](manuscript.md)
+**Can an end-to-end predictively coded Vision Transformer use local prediction errors and iterative inference to recover representations affected by corrupted visual patches?**
 
-The strongest open question is whether **accumulating local prediction errors improves the features a ViT learns at a fixed computational budget**. FabricPC already demonstrates signal arrival at the patch projection under one PC-ALM configuration. The next experiment should determine how much of that result comes from the multiplier and whether using the signal improves classification.
+The [expanded review](manuscript.md) supports a narrower, testable version of this question. A classifier receives one corrupted image. It has no clean reference, class label, damage map, retrieved neighbors or previous video frames. Can it infer which patch observations are unreliable, restore their image-specific hidden representations, and use that information to classify the image more accurately?
 
-This analysis treats the 43 publications as external evidence and the saved FabricPC runs as exploratory internal evidence. The two sets have different sources and do not contribute to a common study count.
+The blind setting is a proposed primary experiment. A known-mask experiment measures completion separately. Both keep parameters fixed at test time and reset all activities and auxiliary states between images.
 
-## 1. Which claims remain open?
+## 1. Where the literature leaves room
 
-| Proposed contribution | Closest prior evidence | What FabricPC adds so far | Remaining gap |
-|---|---|---|---|
-| Applying PC to transformers | [P05](https://arxiv.org/pdf/2211.03481) and [P06](https://arxiv.org/pdf/2212.00720) train language transformers. [P24](https://arxiv.org/pdf/2103.04689) checks a synthetic transformer. | An image classifier with trainable patch and positional embeddings, non-causal attention and class readout. | The broad transformer claim has precedent. Verify the learning rule of [NeuroViT, P01](https://doi.org/10.1109/ICIMCIS68501.2025.11326933) before claiming priority in vision. |
-| Applying augmented Lagrangian learning | [P09](https://arxiv.org/pdf/2605.31022v2) introduces PC-ALM. [P04](https://doi.org/10.21203/rs.3.rs-11059245/v2) reports stage-boundary PC-ALM on a transformer. | An implementation with local multipliers, RMS scaling and temporal averaging. | Isolate the multiplier's incremental effect under the same scaling, update order and compute. Check P04's full method before comparing locality. |
-| Demonstrating early credit | [P07](https://arxiv.org/pdf/2602.07697#page=8) tracks PC/BP agreement in a language transformer. [P11](https://arxiv.org/pdf/2506.23800) studies residual-path imbalance. | Training-time label contrasts and actual parameter gradients across four visual blocks. | Establish where credit goes inside attention. A factor-level cosine can be dominated by a few large parameter tensors. |
-| Demonstrating useful features | [P12](https://arxiv.org/pdf/2609.00686) links update order to early-layer changes in MLPs. | A synthetic task requires a learned patch direction. Natural-image frozen controls remain competitive. | Find conditions where changing the projection improves held-out accuracy or sample efficiency. |
-| Scaling reliably | [P09, Appendix G](https://arxiv.org/pdf/2605.31022v2#page=24) improves ResNet-18 accuracy. [P10](https://arxiv.org/abs/2505.13124) shows the importance of scaling. | A four-block MNIST comparison and separate CIFAR-10 diagnostics. | Establish the depth–budget dependence and determine why long-run CIFAR performance deteriorates. |
-
-**Novelty assessment.** The best candidate is an empirical characterization of when credit reaches individual visual parameters, when the optimizer uses it, and when it benefits the task. A claim of inventing PC-ALM or first measuring PC/BP alignment would conflict with existing work. Priority for a locally trained ViT remains unresolved because key methods are available here only at abstract level. See the [access ledger](papers.csv).
-
-## 2. What the saved experiments actually establish
-
-### A. Signal arrival is measurable. Its cause remains confounded.
-
-The [seed and factor summary](mnist-credit-summary.csv) covers a four-block ViT with 7 × 7 patches, width 32, two heads and MLP width 64. Each method trained for four epochs on 8,192 MNIST images with batch size 32. Final feedforward accuracy uses the same 8,976-image test subset. Each seed contributed 15 sampled optimizer batches. The paired-label trace compared eight images per sample with the same images under shifted labels.
-
-| Seed | Standard PC test | PC-ALM test | Difference | Nonzero patch gradients, PC / ALM | Median ALM patch cosine with BP |
-|---|---:|---:|---:|---:|---:|
-| 0 | 68.09% | 80.66% | +12.57 pp | 0 / 15 | 0.902 |
-| 1 | 45.89% | 81.33% | +35.44 pp | 0 / 15 | 0.880 |
-| 2 | 47.63% | 81.82% | +34.19 pp | 0 / 15 | 0.858 |
-| Mean accuracy or total counts | 53.87% | 81.27% | +27.40 pp | 0 / 45 | — |
-
-Each method had 15 opportunities per seed. Incoming label-dependent patch messages were also detectable in 0 of 45 standard PC probes and 45 of 45 PC-ALM probes. This is stronger evidence than weight movement alone. A zero here means exactly zero in the saved computation. Other schedules, precision levels or scaling choices may yield different results. Three seeds are the independent training units.
-
-| Setting | Standard PC | PC-ALM |
-|---|---:|---:|
-| Inference steps | 360 | 120 |
-| Activity learning rate | 0.001 | 0.1 |
-| Output loss weight | 1.0 | 0.1 |
-| Solver settings | Maximum norm 5 | RMS coordinates, no displacement cap |
-| Local weight gradient | Final iterate | Average over final half |
-| Dual rate | No multiplier | 0.5 |
-
-This is a comparison of two complete configurations. The **27.40-point advantage** cannot be assigned to the multiplier alone. Different output weights also change the scale of the BP reference. Each ratio below uses the corresponding method's own weighted BP gradient on the same batch and weights. Training trajectories diverge after initialization.
-
-### B. Nonzero gradients can still carry little useful information.
-
-The following medians pool 45 observations per method from the original gradient logs. Cosine is undefined for zero vectors. A norm ratio of one means equal magnitude to the BP reference.
-
-| Factor | PC median norm ratio | PC median cosine | ALM median norm ratio | ALM median cosine |
-|---|---:|---:|---:|---:|
-| Patch projection | 0 | Undefined | 0.815 | 0.881 |
-| Attention block 1 | 6.15 × 10⁻¹⁰ | 0.078 | 1.111 | 0.899 |
-| Attention block 2 | 4.88 × 10⁻⁹ | 0.175 | 1.008 | 0.918 |
-| Attention block 3 | 1.68 × 10⁻⁶ | 0.836 | 0.985 | 0.935 |
-| Attention block 4 | 1.86 × 10⁻⁴ | 0.873 | 1.007 | 0.975 |
-
-Standard PC produced a nonzero first-attention gradient on every sampled batch, yet 20 of 45 pointed against BP. The third block illustrates a different failure mode. Its median cosine exceeded 0.83 while its median magnitude was about one millionth of the BP scale. Under ALM, two patch gradients exceeded five times the BP norm with cosines of only 0.099 and 0.135. A single average hides both attenuation and occasional amplification.
-
-The [attention factor](../../fabricpc/nodes/mha_residual.py) combines normalization, query, key, value and output projection with a residual connection. The current logger flattens factor parameters. A strong aggregate result leaves the individual projections unresolved. The residual path can carry an input message while bypassing the attention computation. It has no trainable projection of its own in this addition. Separate path messages from parameter gradients.
-
-### C. Patch learning is demonstrably possible. Its practical value depends on the task.
-
-The earlier detailed report provides three complementary controls. These experiments use different endpoints from the training-time logger.
-
-| Existing control | Observation | Inference |
+| Research gap | What prior work already covers | Decisive extension |
 |---|---|---|
-| Synthetic nullspace task, E07 | ALM 99.78% ± 0.13 pp over three seeds, BP 100%, standard PC and frozen-patch ALM 50%. Reset returned ALM to chance. | ALM learned a necessary direction initially invisible to the projection. This establishes capacity under a constructed task. |
-| MNIST, E07, seed 0 | Frozen at initialization 83.31% versus trainable 80.98%. Reset after training cost 25.79–32.09 pp across three seeds. | Later layers can adapt to a fixed basis. Reset disrupts that adaptation and answers a different question from freezing before training. |
-| CIFAR-10, section 9, 256 updates, three seeds | Trainable vs frozen means were 36.78% vs 39.13% for original ALM and 38.93% vs 39.00% for row-bound ALM. | These short comparisons give little support for an early accuracy advantage from patch learning. Longer paired runs remain informative. |
+| Learning throughout a visual transformer | [NeuroViT](https://doi.org/10.1109/ICIMCIS68501.2025.11326933) describes a feedback module. [PC language transformers](https://arxiv.org/pdf/2211.03481) demonstrate local training in another modality. | Trace the learning signal and derivative boundary for every trainable patch, attention, MLP, classifier and feedback parameter. Resolve NeuroViT's full method before any priority claim. |
+| Predictive correction in visual recognition | [Predify, Fig. 2d](https://proceedings.neurips.cc/paper_files/paper/2021/file/75c58d36157505a600e0695ed0b3a22d-Paper.pdf) already measures hidden-feature recovery in CNNs. [Local generative PC](https://doi.org/10.3389/fncom.2023.1207361) measures occluded-region reconstruction over sequences. | Track corresponding damaged and intact tokens separately during single-image ViT inference. Test whether the corrected representation belongs to this image. |
+| Identifying missing evidence | [Energy Transformer](https://arxiv.org/abs/2302.07253) and [Convergent Energy Transformer](https://openreview.net/pdf?id=Qrfml76eWJ) demonstrate masked completion using energy dynamics. | Compare the same weights with the damage map supplied, withheld and deliberately misplaced. This separates detection quality from conditional reconstruction. |
+| Context and reliability | [ORFormer](https://arxiv.org/pdf/2412.13174) compares a patch with its context, while [RCFormer](https://doi.org/10.5244/c.40.235) refines visibility-aware recovery. | Compare a one-pass contextual estimator, a suppression-only gate and repeated error-driven state updates at matched cost. Disagreement-based attention weighting already has close precedents. |
+| Robustness versus restoration | [RSPC](https://ieeexplore.ieee.org/document/10204027/) explicitly aligns clean and corrupted features during training. [PhiJEPA](https://arxiv.org/abs/2611.27516) uses clean teacher targets for latent denoising. | Separate initial robustness from additional test-time recovery. Match corruption exposure and disclose clean targets or teacher supervision. Intervene on repaired states to test whether they affect recognition. |
 
-A useful next test varies how much class information the initial projection discards. Hold token width and downstream parameters fixed. Construct paired initial projection subspaces with different overlap with a known synthetic teacher direction, preserving singular values. Compare frozen and trainable arms at each overlap. If the advantage grows only as information is removed, that defines a boundary condition for patch plasticity. Assess natural images separately because their task-relevant subspace is unknown.
+The most defensible contribution would be evidence that **locally learned contextual predictions drive useful, spatially selective correction in a ViT when damage locations are unknown**. The map establishes precedents for the constituent ideas. It leaves their combined effect unresolved.
 
-### D. Long-run stability is a separate problem.
+## 2. What has to change in a discriminative PC classifier?
 
-In the earlier row-bound CIFAR-10 run (E12), test accuracy reached 52.20% at epoch 6 and fell to 33.27% at epoch 15. No test target probability crossed the clipping threshold through epoch 9. The decline began before widespread test clipping. Training-time clipping could follow a different timeline. This one trajectory cannot identify the cause.
+Consider a hidden factor with prediction $f_l$ and residual $r_l=h_l-f_l(h_{l-1})$. A feedforward initialization sets every hidden state equal to its prediction. Even a badly corrupted input can satisfy every equation. With no label clamp, external prior or independent prediction, squared residuals have zero gradient there. Multipliers initialized at zero also receive zero residual. More iterations alone cannot discover that the visual evidence is wrong.
 
-Measure raw gradients, actual parameter displacements after Adam, training target probabilities, validation cross-entropy, calibration and feature probes at the same checkpoints. Compare stable logits cross-entropy and the existing loss with all other settings fixed. Test optimizer step size in a separate intervention. If gradients remain aligned while the optimizer displacement worsens the supervised loss on a held-out probe batch, investigate optimizer dynamics before changing the credit rule.
+The [current ViT graph](../../fabricpc/nodes/vit.py) and [local ALM solver](../../fabricpc/core/inference_alm.py) provide ingredients for training. The [earlier credit analysis](credit-analysis.md) concerns signals from supervised labels. It does not establish label-free restoration. Treat the solver as a training choice and separately test what causes corrections at inference.
 
-## 3. Experiment sequence and decisions
+### A candidate mechanism to falsify
 
-### First priority — isolate the multiplier
+Let $o_i$ be the observed embedding of patch $i$, $z_i$ its revisable state and $c_i$ a contextual prediction of that state. Begin with a predictor that cannot read patch $i$ directly. Use positional information and other patch observations to construct $c_i$. Verify isolation by changing only patch $i$ and checking that its initial contextual prediction stays fixed. Masking a single attention diagonal after tokens have already mixed may still leak the target.
 
-1. **Verify the control.** On a small deterministic ViT, compare ordinary unclipped SGD PC and [the ALM solver](../../fabricpc/core/inference_alm.py) with zero dual rate, unit penalty, no normalization, no averaging and matched activity updates. Compare state and gradient paths. The [existing tests](../../tests/test_local_alm.py) cover solver identities and a label-sensitive ViT example. Verify the specific training configuration as well.
-2. **Perform a paired intervention.** Starting from identical weights, run the ALM solver with dual rates 0 and 0.5. Preserve RMS normalization, final-half averaging, output weight, initialization, activity rate and inference steps. The zero-rate arm here is a scaled penalty control. Keep the ordinary PC baseline separately. Include BP as a performance reference.
-3. **Separate immediate from accumulated effects.** At saved checkpoints from both training arms, run both inference rules on the same weights and batches without updating the model. This tests immediate credit transport without confounding it with learned representations. In parallel, compare full training trajectories for the accumulated effect.
-4. **Measure each link.** Record paired-label signal arrival, per-tensor gradient norm and cosine, and the optimizer displacement. For a displacement Δθ, a negative dot product with the BP loss gradient predicts a first-order decrease in that loss. Check the realized change on a separate probe batch. Never feed diagnostic BP gradients into PC training.
-5. **Test usefulness.** Cross dual rate with frozen versus trainable patches. Estimate the paired difference between the two trainable-minus-frozen accuracy gaps. This interaction measures whether the value of patch plasticity changes with the multiplier. It does not by itself establish mediation through a particular gradient.
+For fixed predictions, introduce two local error terms,
 
-Use at least five paired training seeds for a first estimate and plan further replication from seed-level uncertainty. Select settings on validation data. Prior test curves are exploratory. For confirmation, lock a previously untouched evaluation split or use a new dataset. Report failed runs, per-seed results, uncertainty and actual runtime.
+$$
+E_i=\frac{a_i}{2}\lVert z_i-o_i\rVert^2+
+     \frac{b_i}{2}\lVert z_i-c_i\rVert^2,
+\qquad a_i,b_i>0.
+$$
 
-### Second priority — test depth and compute
+The observation weight $a_i$ measures trust in the patch. The context weight $b_i$ measures trust in its prediction. At initialization $z_i=o_i$, the contextual term supplies the first correction $b_i(c_i-o_i)$ under negative-gradient dynamics. This can occur without a label. Initially use fixed weights to isolate the effect of feedback. Later test learned reliability using local prediction statistics. A rare but valid object detail can also disagree with context.
 
-Use 2, 4 and 8 blocks and sweep budgets around the shortest supervised message distance. A zero-initialized multiplier cannot integrate label information before it reaches a factor. Distinguish the first detectable message from the time to a sustained useful update. Compare equal inference steps, equal factor evaluations and equal elapsed time. If a gain disappears at matched runtime, report the computational trade-off. Hold architecture fixed until the solver comparison is understood.
+**An essential baseline follows from the equation.** Holding both weights and context fixed gives the exact optimum
 
-### How the result changes the paper
+$$
+z_i^*=\frac{a_i o_i+b_i c_i}{a_i+b_i}.
+$$
 
-| Observation under matched conditions | Defensible contribution |
+A single weighted blend solves this problem. To justify iteration, test whether refreshing contextual predictions from revised neighboring states produces additional information beyond that blend. Compare against an exact frozen-context update as well as the same number of repeated updates with frozen messages.
+
+This is a proposed local subproblem. If $c_j$ depends on $z_i$, differentiation of a joint energy also produces messages from the other affected factors. A solver claiming full energy descent must include them. A method that stops derivatives through refreshed targets should disclose that approximation and check stability empirically. For learned weights, prevent trivial collapse of both precisions, for example through bounded normalized gates. Train each feedback predictor from a local target, document whether it sees clean paired data, and block differentiation through the sequence of inference steps.
+
+## 3. Minimum experiment that can answer the question
+
+### Stage A. Test repair with the same trained model
+
+Use paired clean and corrupted images. Run a conventional feedforward pass and store the initial state. With identical parameters and corrupted input, compare the following interventions. Clean images and true masks are available to the evaluator only, except for the explicitly marked oracle.
+
+| Arm | Intervention | What it isolates |
+|---|---|---|
+| Initial pass | Zero refinement steps | Robustness already present before inference |
+| Suppression | Downweight suspicious tokens without replacing their content | Ignoring damage |
+| One-pass blend | Apply the analytic fixed-context optimum | Contextual replacement without iteration |
+| Frozen feedback | Repeat updates without refreshing predictions | Numerical relaxation and extra steps |
+| Live feedback | Refresh local predictions and correct states for 1, 2, 4, 8 and 16 steps | Incremental effect of recurrent context |
+| Shuffled feedback | Exchange context across images at matched positions | Dependence on the specific image |
+| Oracle mask | Supply true locations to the same repair mechanism | Effect of knowing which observations to trust |
+
+Keep state initialization, attention capacity, readout, data and parameter values fixed wherever possible. If an ablation changes the inference-time distribution substantially, also train the corresponding control separately. Measure latency, memory, factor evaluations and clean accuracy. Compare with an equal-time feedforward alternative.
+
+### Stage B. Separate learning from feedback
+
+Cross **training rule** (BP or end-to-end PC) with **feedback** (off or on) using the same backbone and supervision. Include a frozen BP backbone with locally trained feedback as a Predify-style control. Add a corruption-trained ViT or RSPC-style alignment baseline. An advantage shared by BP and PC supports the feedback mechanism. A claim that PC training adds value requires a comparison of the feedback gains across training rules.
+
+Within the PC arms, compare scaled penalty-only inference with PC-ALM while holding normalization, schedule and gradient averaging fixed. Run the simpler comparison first. Local training and label-free visual refinement answer different questions.
+
+### Stage C. Stress-test the visual assumption
+
+Start on CIFAR-10 with multiple nonoverlapping patches per image. Generate noise, opaque occlusion and plausible patches copied from unrelated images at predeclared area fractions such as 10%, 25% and 50%. Compare scattered patches with a compact region of the same area. Include patch-grid offsets so the model cannot rely on perfectly aligned boundaries. Keep clean controls and hold out at least one corruption family from tuning.
+
+If the mechanism survives these controls, repeat on a higher-resolution dataset such as Tiny ImageNet. Use CIFAR-10-C as a separate test of common corruptions. Global blur and noise have no naturally defined untouched subset. Report whole-image metrics there. Evaluate adversarial robustness separately if claimed.
+
+## 4. How to tell whether the model actually recovered information
+
+For image $x$, let $h_{li}^{t}(x)$ denote the representation of patch $i$ in layer $l$ after $t$ iterations. Let $M$ denote genuinely corrupted patch locations and $U$ untouched locations. For clean image $x$ and its damaged counterpart $x'$, use a fixed clean reference and compute, for $S=M$ or $U$,
+
+$$
+D_{l,S}(t)=\frac{1}{|S|}\sum_{i\in S}
+\left[1-\cos\left(h_{li}^{t}(x'),h_{li}^{0}(x)\right)\right].
+$$
+
+Define recovery as $D_{l,M}(0)-D_{l,M}(t)$. Positive values indicate movement toward the clean representation. Report initial and final distances, the change for untouched tokens, and clean-image drift across the same steps. Repeat with a clean reference at step $t$ to account for ordinary recurrent changes. Exclude class tokens from patch averages, report undefined zero-vector cases, and compare only corresponding states within a model.
+
+| Alternative explanation | Diagnostic |
 |---|---|
-| Dual rate zero reproduces the credit improvement | Identify which scaling, averaging or schedule changes recover early gradients through separate ablations. |
-| Multiplier improves coverage but direction remains weak | Characterize propagation and stability limits. |
-| Direction improves but frozen and trainable outcomes remain similar | Establish a separation between credit recovery and task benefit. |
-| The trainable advantage grows with information loss and replicates on natural images | Demonstrate conditions under which local credit improves representation learning. |
-| Gains persist across depth and matched wall time | Support a bounded scaling claim over the tested architectures and budgets. |
+| Features collapse toward an average | Compare similarity to the correct clean image and shuffled clean images of the same class. Track embedding variance, norms and position-only similarity. |
+| The model only learns a damage detector | Measure detection precision–recall against true masks and compare recovery with the suppression-only arm. |
+| The classifier only uses intact patches | Revert corrected damaged tokens to their pre-refinement values at a chosen layer and recompute the downstream prediction with further feedback disabled. Compare with reverting a matched number of intact tokens. |
+| Accuracy improves by chance or selection | Lock the layer, step budget and corruption mix on validation data. Use paired seeds and paired images. Report both corrected and newly introduced errors. |
+| Recovery uses extra supervision or capacity | Match clean targets, augmentation, parameter budget and inference time. Report separately any teacher, pretrained weights or mask labels. |
 
-## Evidence provenance
+A state intervention can create unusual combinations of hidden values. Treat reversal as evidence of dependence alongside suppression and shuffled-feedback controls. Complete occlusion can make a patch's exact content unidentifiable. Report plausible completion and image-specific recovery separately.
 
-- The [review](manuscript.md) contains the database search, screening limitations and quantitative literature synthesis. Internal results above are outside the review corpus.
-- The new [summary CSV](mnist-credit-summary.csv) aggregates the existing local files under `vit-credit-report/mnist-seed{0,1,2}/`. Each row groups `gradients.csv` by seed, method and factor. Nonzero means norm greater than zero. Medians use defined values only. The patch trace counts update indices where any step in `trace.csv` had positive incoming label RMS. Final accuracy comes from epoch 4 of `training.csv` and repeats across factors. Count each seed once. Pooled medians require the original logs.
-- Logger reference: branch `codex/vit-credit-transport`, commit `12f6244`, file `diagnostics/vit_credit_trace.py`. Model and solver reference: `b311a94`. The logger uses the full training batch for parameter gradients and an eight-image subset for label contrasts.
-- Historical controls: local `reports/vit_research_2026_11_13/ViT_Predictive_Coding_Research_Report_Revised_2026-11-25.docx`, sections 7, 9 and 10. Original logs, checkpoints and report files remain outside this review commit. No model training was performed for this analysis.
+### Proposed decision rule
+
+Fix the first block's patch outputs and four iterations as the initial primary measurement, subject to validation before locking a fresh evaluation. Compare live feedback with both the one-pass blend and suppression. Estimate paired changes in damaged-token distance and corrupted-image accuracy across at least five training seeds, with uncertainty over seeds. Show clean performance and untouched-token damage alongside both outcomes. Specify a tolerable clean-accuracy cost before testing. Keep full trajectories as secondary results.
+
+| Observed result | Supported conclusion |
+|---|---|
+| Better performance only with known locations | Conditional completion works. Blind localization remains open. |
+| Higher accuracy with no image-specific recovery | The model is more robust. Suppression or redistribution of attention remains a possible cause. |
+| Correct features return but recognition does not change | The model can restore information that the current readout may not need. |
+| One-pass blending matches live feedback | Context predicts missing evidence, with little reason to pay for recurrent inference. |
+| Live feedback improves recovery and recognition, and reverting repaired tokens erodes the gain | Evidence that iterative restoration contributes to recognition in the tested conditions. |
+| The last result holds equally under BP and PC | Local PC supports the mechanism. The benefit may generalize across learning rules. |
+
+## 5. Publication boundary
+
+A positive paper could report **blind, patch-resolved recovery through iterative predictive inference in a locally trained ViT**. Report the precise factor boundaries, any within-factor autodifferentiation and all external signals. Until full methods are verified for the closest candidates, priority remains open. The strongest contribution would be a controlled demonstration of how inference changes the evidence used for recognition.
