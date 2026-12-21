@@ -15,6 +15,12 @@ The strongest test is blind recovery. Give a locally trained ViT one damaged ima
 
 Across both searches there are **828 distinct OpenAlex IDs and 57 mapped records**. The two searches overlap by 51 IDs. The web-only comparisons linked in the manuscript are additional context. The counts describe a targeted scoping review, with unresolved eligibility and access limits described in the methods.
 
+## Closest comparisons
+
+[NeuroViT, HERT and FabricPC side by side](direct-evidence.md#neurovit-hert-and-fabricpc). NeuroViT transforms the final class token. HERT describes layer-local prediction, with the training algorithm still unavailable. FabricPC exposes both state inference and local parameter updates across its ViT. Blind patch recovery remains an experimental question.
+
+NeuroViT is P01, upgraded from abstract to full-text assessment. HERT is supplementary project evidence. These changes leave the search and mapping totals unchanged.
+
 ## Added readings on robustness
 
 **R01** [ProcNet: Deep Predictive Coding Model for Robust-to-occlusion Visual Segmentation and Pose Estimation](https://doi.org/10.48550/arxiv.2310.18009) (2023, PDF methods). ProcNet tests transient occlusion for pose and segmentation. Its convolutional recurrent network uses backpropagation.
@@ -51,7 +57,7 @@ The links lead to papers or publication records. Each note pairs the finding wit
 
 ### Vision transformer candidates
 
-**P01** [NeuroViT: A Neuro-Adaptive Vision Transformer with Predictive Coding for Interpretable Multi-Class Ocular Disease Classification](https://doi.org/10.1109/icimcis68501.2025.11326933) (2025). ViT-Base/16 retinal classification with feedback plus three other modules. Obtain the training equations before concluding that PC trains attention. The combined ablation cannot isolate feedback.
+**P01** [NeuroViT: A Neuro-Adaptive Vision Transformer with Predictive Coding for Interpretable Multi-Class Ocular Disease Classification](https://doi.org/10.1109/icimcis68501.2025.11326933) (2025). PCFL transforms the final class token after 12 pretrained ViT blocks. No local encoder update is specified. Removing PCFL alone yielded 94.91% versus 94.67% for the full model under different training durations.
 
 **P02** [PixelPrune: Pixel-Level Adaptive Visual Token Reduction via Predictive Coding](https://doi.org/10.48550/arxiv.2604.00886) (2026). Prunes patches before the visual encoder. A smaller token budget changes compute and gives no evidence of local parameter credit.
 

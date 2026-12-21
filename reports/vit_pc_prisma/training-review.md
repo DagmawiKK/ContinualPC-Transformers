@@ -10,7 +10,7 @@
 
 **Methods.** We mapped records indexed by OpenAlex from 1 January 2020 through 21 December 2026. Six queries covered vision transformers, predictive coding, local learning, and credit assignment. Targeted publisher and proceedings searches supplemented the database search. We classified evidence by architecture, learning rule, and the extent of source verification. We used narrative synthesis because the studies measured different outcomes.
 
-**Results.** The searches yielded 676 records and 624 distinct OpenAlex identifiers. We selected 43 records for a targeted evidence map. Three concerned visual transformer candidates, five focused on transformer learning, and 35 addressed related mechanisms or controls. NeuroViT incorporated predictive feedback into a ViT, but the available abstract left the backbone learning rule unresolved. PC studies demonstrated transformer learning on language tasks. In a separate ResNet-18 comparison, PC-ALM improved CIFAR-10 test accuracy by 18.25 percentage points over standard PC and remained 16.26 points below backpropagation (BP).
+**Results.** The searches yielded 676 records and 624 distinct OpenAlex identifiers. We selected 43 records for a targeted evidence map. Three concerned visual transformer candidates, five focused on transformer learning, and 35 addressed related mechanisms or controls. NeuroViT applied a residual transformation after the encoder and specified no local backbone learning rule. PC studies demonstrated transformer learning on language tasks. In a separate ResNet-18 comparison, PC-ALM improved CIFAR-10 test accuracy by 18.25 percentage points over standard PC and remained 16.26 points below backpropagation (BP).
 
 **Conclusion.** The mapped evidence leaves open whether a fixed number of local inference steps can deliver useful credit to both patch and attention weights in a ViT. A decisive comparison should isolate the multiplier, measure the direction of parameter updates throughout training, and test whether early features contribute to held-out performance.
 
@@ -66,8 +66,9 @@ flowchart TD
     B --> D["Selected for evidence map · 43"]
     B --> E["Outside targeted map · 581"]
     D --> F["PDF searched · 33"]
+    D --> I["Full paper reviewed · 1 (NeuroViT)"]
     D --> G["Publisher methods checked · 1"]
-    D --> H["Abstract-level assessment · 9"]
+    D --> H["Abstract-level assessment · 8"]
 ~~~
 
 The 581 records outside the map comprise 329 outside the targeted shortlist, 139 other PC titles, 55 unresolved title-only records, 36 contrastive PC tags, 18 other vision keyword matches, and four individual cases concerning weather, a broad synthesis, segmentation, and diffusion. These are [screening tags](screening.csv). The 55 unresolved titles and the separate weather record without an abstract illustrate the limits of this screening. The flow counts records. Distinct records can describe overlapping studies or publication versions.
@@ -84,11 +85,13 @@ The narrow title and abstract query returned seven records. Three concerned cont
 
 | Candidate | Role of prediction | Evidence for local ViT learning |
 |---|---|---|
-| [NeuroViT, P01](https://doi.org/10.1109/ICIMCIS68501.2025.11326933) | Feedback within a ViT-Base/16 retinal classifier | Unresolved. The abstract describes the module but omits the parameter update path. |
+| [NeuroViT, P01](https://doi.org/10.1109/ICIMCIS68501.2025.11326933) | Residual transformation of the final class token | The full paper describes fine-tuning and gives no local PC updates for encoder weights. |
 | [PixelPrune, P02](https://arxiv.org/abs/2604.00886) | Predictable patches are removed before visual encoding | The reported operation changes the token stream. It does not demonstrate local updates to the encoder. |
 | [NeuralVisionNet, P03](https://doi.org/10.3389/fncom.2026.1781080) | Video Swin features support probabilistic visual anticipation | The described forecasting objective leaves local training of patch and attention projections unestablished. |
 
-NeuroViT reports 94.67% accuracy for four retinal classes and 94.91% in an ablation involving saliency guidance and predictive feedback. The 0.24-point difference cannot identify the independent effect of feedback. More importantly, neither accuracy establishes how the backbone learned. The required evidence is a training equation or implementation tracing the parameter update back to the local error.
+NeuroViT Table II reports 94.67% for the full model and 94.91% separately without PCFL and without SGAP. Section IV.A gives eight epochs for the full model and six for ablations. This limits attribution of the small difference to either module.
+
+[HERT](https://amolkelkar.me/projects/hierarchical-predictive-coding-transformer/) explores next-layer prediction and residual propagation. The author's public materials describe multiple variants and staged training. They leave the iterative state equations and gradient boundaries unresolved. We treat HERT as supplementary project evidence outside the indexed sample. See the [comparison with FabricPC](direct-evidence.md#neurovit-hert-and-fabricpc).
 
 ### 3.2 What transfers from transformer studies?
 
@@ -162,9 +165,9 @@ Use validation data for model selection. Evaluate locked settings on held-out da
 
 ### 4.4 Limitations
 
-OpenAlex was the only database with an enumerated retrieval set. The supplemental searches were selective. The broad PC query dominated the sample, and the indexed full-text query yielded no selected records. Keyword filtering may have missed relevant methods described under different terminology or confined to an appendix. Nine records relied on abstracts, including the closest visual candidate and the stage-boundary preprint. Neither source can settle the precise boundaries of differentiation. The record counts describe this search and cannot estimate the prevalence of local training across all ViTs.
+OpenAlex was the only database with an enumerated retrieval set. The supplemental searches were selective. The broad PC query dominated the sample, and the indexed full-text query yielded no selected records. Keyword filtering may have missed relevant methods described under different terminology or confined to an appendix. Eight records rely on abstracts, including the stage-boundary preprint. HERT also lacks a verifiable public training implementation. The record counts describe this search and cannot estimate the prevalence of local training across all ViTs.
 
-Before asserting priority, the highest-value checks are to obtain the full NeuroViT and stage-boundary methods, resolve title-only candidates, follow citations in both directions, and independently repeat screening in additional bibliographic databases. A second reviewer should verify study versions and adjudicate ambiguous learning rules.
+Before asserting priority, the highest-value checks are to seek the HERT trainer and full stage-boundary methods, resolve title-only candidates, follow citations in both directions, and independently repeat screening in additional bibliographic databases. A second reviewer should verify study versions and adjudicate ambiguous learning rules.
 
 ## 5. Conclusion
 

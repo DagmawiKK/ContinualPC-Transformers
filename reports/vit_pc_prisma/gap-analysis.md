@@ -10,13 +10,21 @@ The blind setting is a proposed primary experiment. A known-mask experiment meas
 
 | Research gap | What prior work already covers | Decisive extension |
 |---|---|---|
-| Learning throughout a visual transformer | [NeuroViT](https://doi.org/10.1109/ICIMCIS68501.2025.11326933) describes a feedback module. [PC language transformers](https://arxiv.org/pdf/2211.03481) demonstrate local training in another modality. | Trace the learning signal and derivative boundary for every trainable patch, attention, MLP, classifier and feedback parameter. Resolve NeuroViT's full method before any priority claim. |
+| Learning throughout a visual transformer | [NeuroViT](https://doi.org/10.1109/ICIMCIS68501.2025.11326933) transforms a class token after encoding. [HERT](https://amolkelkar.me/projects/hierarchical-predictive-coding-transformer/) explores local prediction, with gradient boundaries unverified. | Document the local update for every trainable factor, including any new feedback predictor. Trace label-dependent credit separately from label-free visual inference. |
 | Predictive correction in visual recognition | [Predify, Fig. 2d](https://proceedings.neurips.cc/paper_files/paper/2021/file/75c58d36157505a600e0695ed0b3a22d-Paper.pdf) already measures hidden-feature recovery in CNNs. [Local generative PC](https://doi.org/10.3389/fncom.2023.1207361) measures occluded-region reconstruction over sequences. | Track corresponding damaged and intact tokens separately during single-image ViT inference. Test whether the corrected representation belongs to this image. |
 | Identifying missing evidence | [Energy Transformer](https://arxiv.org/abs/2302.07253) and [Convergent Energy Transformer](https://openreview.net/pdf?id=Qrfml76eWJ) demonstrate masked completion using energy dynamics. | Compare the same weights with the damage map supplied, withheld and deliberately misplaced. This separates detection quality from conditional reconstruction. |
 | Context and reliability | [ORFormer](https://arxiv.org/pdf/2412.13174) compares a patch with its context, while [RCFormer](https://doi.org/10.5244/c.40.235) refines visibility-aware recovery. | Compare a one-pass contextual estimator, a suppression-only gate and repeated error-driven state updates at matched cost. Disagreement-based attention weighting already has close precedents. |
 | Robustness versus restoration | [RSPC](https://ieeexplore.ieee.org/document/10204027/) explicitly aligns clean and corrupted features during training. [PhiJEPA](https://arxiv.org/abs/2611.27516) uses clean teacher targets for latent denoising. | Separate initial robustness from additional test-time recovery. Match corruption exposure and disclose clean targets or teacher supervision. Intervene on repaired states to test whether they affect recognition. |
 
 The most defensible contribution would be evidence that **locally learned contextual predictions drive useful, spatially selective correction in a ViT when damage locations are unknown**. The map establishes precedents for the constituent ideas. It leaves their combined effect unresolved.
+
+### What the two closest projects change about the experiment
+
+**NeuroViT provides a control for the location of feedback.** Its PCFL changes the class token after all patch interactions. For a single saved forward pass, this operation leaves every upstream patch state unchanged. Add the published class-token transform before our classifier as an isolated PCFL-style control, holding the backbone fixed. Compare it with contextual updates to the patch states. Report any accuracy change alongside the patch trajectory. The control reproduces one equation, not the full retinal classifier. Match training durations in any retrained comparison.
+
+**HERT raises a question about learning dynamics.** A predictor can learn its neighbor's representation with one local loss. Iterative PC additionally revises latent activities in response to neighboring errors. HERT's public figures cannot distinguish those possibilities. An independently specified one-pass local predictor would test whether recurrent correction adds value. Label it as our comparator unless HERT's actual training procedure becomes available.
+
+**FabricPC gives us the training mechanism.** Our [source comparison](direct-evidence.md#neurovit-hert-and-fabricpc) traces both standard PC and PC-ALM through patch, attention and readout factors. Test the additional visual mechanism on the same trained weights with feedback enabled and disabled. This separates the effect of learning a ViT locally from the effect of correcting it during recognition.
 
 ## 2. What has to change in a discriminative PC classifier?
 
@@ -57,6 +65,7 @@ Use paired clean and corrupted images. Run a conventional feedforward pass and s
 | Arm | Intervention | What it isolates |
 |---|---|---|
 | Initial pass | Zero refinement steps | Robustness already present before inference |
+| PCFL-style readout | Apply the NeuroViT residual equation to the final class representation only | A change in classification with identical upstream patch states |
 | Suppression | Downweight suspicious tokens without replacing their content | Ignoring damage |
 | One-pass blend | Apply the analytic fixed-context optimum | Contextual replacement without iteration |
 | Frozen feedback | Repeat updates without refreshing predictions | Numerical relaxation and extra steps |
