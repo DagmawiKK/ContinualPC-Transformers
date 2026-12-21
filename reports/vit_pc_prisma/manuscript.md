@@ -143,7 +143,7 @@ The proposed experiment below uses BP as a reference on identical weights and in
 
 ### 4.3 Implications for a FabricPC experiment
 
-The following design is a proposal derived from the review. No FabricPC training results enter the literature counts.
+The following design is a proposal derived from the review. The [companion gap analysis](gap-analysis.md) compares these questions with exploratory FabricPC results and ranks the remaining experiments. No FabricPC training results enter the literature counts.
 
 | Question | Matched comparison | Primary observation |
 |---|---|---|

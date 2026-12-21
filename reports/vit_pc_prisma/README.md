@@ -4,7 +4,7 @@
 
 The strongest research question is whether **local multipliers improve credit to the patch projection and attention branches at a fixed inference budget**, and whether those changes help image classification. The search located prior work on each ingredient. **No paper in this map verified all three together** — a patch-based vision transformer, iterative predictive coding (PC) inference inside its backbone, and local weight updates to the patch and attention projections. One especially relevant paper, NeuroViT, needs full-text verification. A claim of being first would be premature.
 
-[Read the review manuscript](manuscript.md) · [Annotated records](papers.csv) · [BibTeX](papers.bib) · [Search queries](searches.csv) · [Screening ledger](screening.csv) · [Additional source checks](direct-evidence.md)
+[Read the review manuscript](manuscript.md) · [Research gaps and FabricPC evidence](gap-analysis.md) · [Annotated records](papers.csv) · [BibTeX](papers.bib) · [Search queries](searches.csv) · [Screening ledger](screening.csv) · [Additional source checks](direct-evidence.md)
 
 ## What has already been demonstrated?
 
