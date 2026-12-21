@@ -153,6 +153,11 @@ def get_graph_param_gradient(
         params, init_state, clamps, structure
     )
 
+    # Local factors sum over examples. Reduce only their parameter partials
+    # here, before pmean across equal-sized shards. Leave inference unchanged.
+    if structure.config.get("mean_parameter_gradients", False):
+        grads = jax.tree.map(lambda g: g / batch_size, grads)
+
     # Compute energy (ignore terminal input nodes), normalized per sample
     energy = sum(
         [

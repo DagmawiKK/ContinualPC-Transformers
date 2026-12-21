@@ -11,6 +11,7 @@ os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from fabricpc.core.inference import InferenceSGD
@@ -598,3 +599,127 @@ class TestVitGaussianPrecision:
         from fabricpc.core.energy import CrossEntropyEnergy
 
         assert isinstance(head_energy, CrossEntropyEnergy)
+
+
+def test_logits_energy_and_bp_agree_on_extreme_errors():
+    from types import SimpleNamespace
+    from fabricpc.training.train_backprop import _supervised_loss
+
+    graph = _tiny_vit(logits_head=True, output_precision=0.25)
+    name = graph.task_map["y"]
+    head = graph.nodes[name].node_info.energy
+    logits = jnp.array([[1000.0, -1000.0], [0.0, 0.0]])
+    labels = jnp.array([[0.0, 1.0], [1.0, 0.0]])
+
+    def bp(z):
+        state = SimpleNamespace(nodes={name: SimpleNamespace(z_mu=z)})
+        return _supervised_loss(state, labels, graph, "cross_entropy")
+
+    def pc(z):
+        return head.energy(labels, z, head.config).mean()
+
+    np.testing.assert_allclose(pc(logits), 0.25 * (2000 + np.log(2)) / 2)
+    np.testing.assert_allclose(bp(logits), pc(logits))
+    for loss in (pc, bp):
+        np.testing.assert_allclose(
+            jax.grad(loss)(logits), 0.25 * (jax.nn.softmax(logits) - labels) / 2
+        )
+    np.testing.assert_allclose(
+        head.grad_latent(labels, logits, head.config),
+        jax.grad(lambda y: head.energy(y, logits, head.config).sum())(labels),
+    )
+
+
+def test_local_head_gradient_uses_only_inferred_parent_and_batch_mean():
+    from fabricpc.training.train import get_graph_param_gradient
+
+    graph = _tiny_vit(
+        image_shape=(4, 4, 1),
+        patch_size=2,
+        depth=1,
+        embed_dim=4,
+        mlp_dim=8,
+        num_classes=2,
+        use_mupc=False,
+        logits_head=True,
+        output_precision=0.25,
+        mean_parameter_gradients=True,
+        inference=InferenceSGD(eta_infer=0.01, infer_steps=1),
+    )
+    key = jax.random.PRNGKey(7)
+    params = initialize_params(graph, key)
+    batch = {"x": jnp.ones((2, 4, 4, 1)), "y": jnp.eye(2)}
+    grads, _, state = get_graph_param_gradient(params, batch, graph, key)
+    name = graph.task_map["y"]
+    head = params.nodes[name]
+    edge, weights = next(iter(head.weights.items()))
+    parent = state.nodes["cls_readout"].z_latent
+    logits = parent @ weights + head.biases.get("b", 0.0)
+    delta = 0.25 * (jax.nn.softmax(logits) - batch["y"]) / 2
+    np.testing.assert_allclose(
+        grads.nodes[name].weights[edge], parent.T @ delta, atol=1e-6
+    )
+    # One synchronous round cannot carry label information back to the stem.
+    for partial in jax.tree.leaves(grads.nodes["patch_embed"]):
+        np.testing.assert_allclose(partial, 0, atol=1e-6)
+
+
+def test_factor_partials_against_directional_finite_differences():
+    """Hold neighboring states fixed and check each ViT factor separately."""
+    from fabricpc.core.inference import gather_inputs
+    from fabricpc.training.train_backprop import compute_forward_pass
+
+    graph = _tiny_vit(
+        image_shape=(4, 4, 1),
+        patch_size=2,
+        depth=1,
+        embed_dim=4,
+        mlp_dim=8,
+        num_classes=2,
+        use_mupc=False,
+        logits_head=True,
+    )
+    key = jax.random.PRNGKey(1)
+    params = initialize_params(graph, key)
+    state = compute_forward_pass(params, graph, {"x": jnp.ones((1, 4, 4, 1))}, key)
+    rng = np.random.default_rng(9)
+
+    def random_like(x):
+        return jnp.asarray(rng.normal(size=x.shape), dtype=x.dtype)
+
+    for name, node in graph.nodes.items():
+        info = node.node_info
+        if not info.in_degree:
+            continue
+        cls = info.node_class
+        p = params.nodes[name]
+        inputs = jax.tree.map(random_like, gather_inputs(info, graph, state))
+        target = state.nodes[name]
+        latent = random_like(target.z_latent) if info.out_degree else jnp.eye(2)[:1]
+        target = target._replace(z_latent=latent)
+        _, dx, dz = cls.forward_and_latent_grads(p, inputs, target, info, True)
+        _, dp = cls.forward_and_weight_grads(p, inputs, target, info)
+
+        def energy(p, x, z):
+            return cls.forward(p, x, target._replace(z_latent=z), info)[0]
+
+        args = [p, inputs, latent]
+        for index, grad in enumerate((dp, dx, dz)):
+            direction = jax.tree.map(random_like, grad)
+            analytic = sum(jax.tree.leaves(jax.tree.map(jnp.vdot, grad, direction)))
+
+            def perturbed(step):
+                values = args.copy()
+                values[index] = jax.tree.map(
+                    lambda x, d: x + step * d, args[index], direction
+                )
+                return energy(*values)
+
+            numeric = (perturbed(1e-3) - perturbed(-1e-3)) / 2e-3
+            np.testing.assert_allclose(
+                analytic,
+                numeric,
+                rtol=0.01,
+                atol=0.004,
+                err_msg=f"{name} argument {index}",
+            )

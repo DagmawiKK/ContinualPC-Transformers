@@ -296,7 +296,11 @@ def test_quick_synthetic_pc_and_backprop_write_outputs(demo, tmp_path):
         assert payload["config"]["eta_infer"] == pytest.approx(1e-3)
         history = json.loads(history_path.read_text())
         assert history["epochs"] == [1]
-        assert len(history["test_accuracy"]) == 1
+        assert "test_accuracy" not in history
+        assert history["validation_accuracy"] == [payload["validation"]["accuracy"]]
+        assert payload["best_epoch"] == history["best_epoch"] == 1
+        assert payload["test"]["count"] == 4
+        assert payload["full_test"]
         if mode == "pc":
             assert payload["final_train_energy"] is not None
             assert history["train_energy"]
@@ -434,3 +438,32 @@ def test_demo_saves_replay_batch_and_last_finite_optimizer_on_failure(demo, tmp_
         np.isfinite(v).all()
         for v in jax.tree.leaves((payload["params"], payload["optimizer_state"]))
     )
+
+
+def test_split_is_stratified_disjoint_and_reproducible(demo):
+    labels = np.eye(3)[np.repeat(np.arange(3), [10, 20, 30])]
+    fit, val = demo.split_indices(labels, 0.2, 17)
+    np.testing.assert_array_equal(labels[val].sum(0), [2, 4, 6])
+    np.testing.assert_array_equal(np.sort(np.r_[fit, val]), np.arange(60))
+    for expected, actual in zip((fit, val), demo.split_indices(labels, 0.2, 17)):
+        np.testing.assert_array_equal(expected, actual)
+    assert not np.array_equal(val, demo.split_indices(labels, 0.2, 18)[1])
+
+
+def test_evaluation_keeps_tail_and_excludes_labels(demo):
+    x = np.array([[100, -100], [100, -100], [-100, 100]])[:, None, None, :]
+    y = np.eye(2)[[0, 0, 0]]
+    loader = demo.ImageClassificationLoader(x, y, 2, shuffle=False, drop_last=False)
+
+    def predict(params, inputs):
+        assert set(inputs) == {"x"}
+        return inputs["x"][:, 0, 0]
+
+    metrics = demo.evaluate_logits(predict, None, loader)
+    assert metrics["count"] == 3
+    assert metrics["accuracy"] == pytest.approx(2 / 3)
+    assert metrics["ce"] == pytest.approx(200 / 3)
+    assert metrics["below_clip_fraction"] == pytest.approx(1 / 3)
+    assert metrics["ece15"] == pytest.approx(1 / 3)
+    with pytest.raises(FloatingPointError):
+        demo.classification_metrics(np.full_like(y, np.nan), y)

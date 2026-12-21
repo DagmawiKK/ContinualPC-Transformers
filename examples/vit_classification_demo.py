@@ -11,10 +11,15 @@ Architecture::
       → LearnedPositionEmbedding (owns CLS)
       → Pre-LN encoder × L  (bidirectional, no RoPE)
       → ClassTokenReadout
-      → Linear head (Softmax + CE)
+      → Linear head (logits + stable CE)
 
 Default inference uses ``InferenceSGDNormClip`` (mixed Gaussian+CE energy).
 Dropout masks are graph inputs injected by ``DropoutAwareLoader``.
+
+Phase 1 selects the highest validation accuracy (lower CE breaks ties), then
+scores the selected checkpoint once on test. All methods use feedforward
+evaluation, unweighted reporting CE and batch-mean parameter gradients.
+Use a separate --output-dir for each hyperparameter sweep.
 
 Usage::
 
@@ -35,11 +40,28 @@ Usage::
         --solver local_alm --disable_mupc --eta_infer 0.1 --infer_steps 120 \
         --output_precision 0.1 --dropout_rate 0
 
-    # Multi-seed sweep
-    for s in 0 1 2; do
-      PYTHONPATH=. python examples/vit_classification_demo.py --mode pc --seed $s
-      PYTHONPATH=. python examples/vit_classification_demo.py --mode backprop --seed $s
+    # Matched Phase 1 sweep (Bash). Start with a fresh output directory.
+    set -e
+    for dataset in mnist cifar10; do
+      for seed in 0 1 2; do
+        run=(python examples/vit_classification_demo.py --dataset "$dataset"
+             --seed "$seed" --split_seed 42 --output-dir runs/phase1
+             --depth 4 --embed_dim 32 --num_heads 2 --mlp_dim 64
+             --epochs 20 --batch_size 32 --lr 0.001 --dropout_rate 0
+             --disable_mupc --output_precision 0.1 --infer_steps 120)
+        "${run[@]}" --mode backprop
+        "${run[@]}" --mode pc --solver spc --eta_infer 0.001
+        "${run[@]}" --mode pc --solver local_alm --eta_infer 0.1
+      done
     done
+    python diagnostics/analyze_vit_results.py --runs-dir runs/phase1
+
+The PC solvers have equal iteration counts and different step sizes. Their
+per-step costs differ. For historical 360-step standard PC, use a separate
+output directory. The canonical checkpoint is validation-selected. The _last
+checkpoint holds the final epoch. Each history records the 99th percentile of
+CE, 15-bin calibration error, and the fraction of true-class probabilities
+below the former 1e-7 floor. Monitor these alongside the fixed training probe.
 """
 
 import argparse
@@ -77,7 +99,7 @@ from fabricpc.graph_initialization.state_initializer import initialize_graph_sta
 from fabricpc.nodes.vit import create_vit_classifier
 from fabricpc.training.train import _convert_batch, train_pcn
 from fabricpc.training.train_autoregressive import create_dropout_clamps
-from fabricpc.training.train_backprop import evaluate_backprop, train_backprop
+from fabricpc.training.train_backprop import compute_forward_pass, train_backprop
 
 DATASET_SPECS: Dict[str, Dict[str, Any]] = {
     "mnist": {
@@ -106,7 +128,7 @@ def _one_hot(labels: np.ndarray, num_classes: int) -> np.ndarray:
 class ImageClassificationLoader:
     """Yield ``(images, labels)`` batches. Compatible with ``_convert_batch``.
 
-    Images are ``(B, H, W, C)`` float32 in ``[0, 1]``. Labels are ``(B, K)``
+    Images are ``(B, H, W, C)`` float32. Labels are ``(B, K)``
     float32 one-hot. Shuffle uses a NumPy RNG so epochs are reproducible
     from ``seed``.
     """
@@ -432,20 +454,74 @@ def load_dataset(
     x_train = x_train.astype(np.float32) / 255.0
     x_test = x_test.astype(np.float32) / 255.0
 
-    # Per-channel standardization using train statistics. Zero-mean/unit-var
-    # inputs matter for both backprop and PC (the Gaussian stem energy assumes
-    # a well-scaled target). Stats are computed on train and applied to both.
-    mean = x_train.mean(axis=(0, 1, 2), keepdims=True)
-    std = x_train.std(axis=(0, 1, 2), keepdims=True) + 1e-6
-    x_train = (x_train - mean) / std
-    x_test = (x_test - mean) / std
-
     y_train = _one_hot(y_train, spec["num_classes"])
     y_test = _one_hot(y_test, spec["num_classes"])
     return x_train, y_train, x_test, y_test
 
 
+def split_indices(labels, fraction, seed):
+    """Seeded stratified holdout with an exact total, including tiny smoke sets."""
+    if not 0 < fraction < 1 or len(labels) < 2:
+        raise ValueError("Need at least two examples and 0 < validation_fraction < 1")
+    rng = np.random.default_rng(seed)
+    classes = labels.argmax(axis=1)
+    size = min(len(labels) - 1, max(1, round(len(labels) * fraction)))
+    train, val = [], []
+    seen = 0
+    for label in np.unique(classes):
+        indices = rng.permutation(np.flatnonzero(classes == label))
+        seen += len(indices)
+        take = round(seen * size / len(labels)) - len(val)
+        val.extend(indices[:take])
+        train.extend(indices[take:])
+    return rng.permutation(train), rng.permutation(val)
+
+
+def channel_stats(images):
+    axes = (0, 1, 2)
+    mean = images.mean(axis=axes, dtype=np.float64).astype(np.float32)
+    std = images.std(axis=axes, dtype=np.float64).astype(np.float32)
+    return mean, std + 1e-6
+
+
 # Evaluation
+
+
+def classification_metrics(logits, targets):
+    """Unweighted metrics on all examples, including the short last batch."""
+    logits = np.asarray(logits, dtype=np.float64)
+    if not np.isfinite(logits).all():
+        raise FloatingPointError("Non-finite classification logits")
+    shifted = logits - logits.max(axis=1, keepdims=True)
+    log_probs = shifted - np.log(np.exp(shifted).sum(axis=1, keepdims=True))
+    losses = -(targets * log_probs).sum(axis=1)
+    confidence = np.exp(log_probs.max(axis=1))
+    predicted = logits.argmax(axis=1)
+    correct = predicted == targets.argmax(axis=1)
+    bins = np.minimum((confidence * 15).astype(int), 14)
+    calibration = np.bincount(bins, weights=confidence - correct)
+    return {
+        "count": len(targets),
+        "accuracy": float(correct.mean()),
+        "ce": float(losses.mean()),
+        "ce_p99": float(np.percentile(losses, 99)),
+        "confidence": float(confidence.mean()),
+        "largest_class_share": float(np.bincount(predicted).max() / len(targets)),
+        "ece15": float(np.abs(calibration).sum() / len(targets)),
+        "below_clip_fraction": float((losses > -np.log(1e-7)).mean()),
+        "logit_rms": float(np.sqrt(np.mean(logits**2))),
+    }
+
+
+def evaluate_logits(predict, params, loader):
+    logits, targets = [], []
+    for data in loader:
+        batch = _convert_batch(data)
+        targets.append(np.asarray(batch.pop("y")))
+        logits.append(np.asarray(predict(params, batch)))
+    if not logits:
+        raise ValueError("Empty evaluation loader")
+    return classification_metrics(np.concatenate(logits), np.concatenate(targets))
 
 
 def evaluate_pcn_classification(
@@ -525,24 +601,15 @@ def wrap_loaders(
 
 
 def plot_curves(history: Dict[str, Any], path: str, tag: str) -> None:
-    fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
-    epochs = history["epochs"]
-    axes[0].plot(epochs, [acc * 100.0 for acc in history["test_accuracy"]], "o-")
-    axes[0].set_xlabel("Epoch")
-    axes[0].set_ylabel("Test accuracy (%)")
-    axes[0].set_title(f"Test accuracy ({tag})")
-    axes[0].grid(True)
-
-    if history.get("train_energy"):
-        axes[1].plot(epochs, history["train_energy"], "s--", color="tab:red")
-        axes[1].set_ylabel("Train energy")
-        axes[1].set_title("PC train energy")
-    elif history.get("train_loss"):
-        axes[1].plot(epochs, history["train_loss"], "s--", color="tab:orange")
-        axes[1].set_ylabel("Train loss")
-        axes[1].set_title("Backprop train loss")
-    axes[1].set_xlabel("Epoch")
-    axes[1].grid(True)
+    fig, axes = plt.subplots(1, 3, figsize=(14, 4))
+    fig.suptitle(tag)
+    for ax, field in zip(axes, ("accuracy", "ce", "confidence")):
+        for split in ("train_probe", "validation"):
+            ax.plot(history["epochs"], history[f"{split}_{field}"], label=split)
+        ax.axvline(history["best_epoch"], color="grey", linestyle=":")
+        ax.set(xlabel="Epoch", ylabel=field.upper() if field == "ce" else field)
+        ax.grid(True)
+    axes[0].legend()
     fig.tight_layout()
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=150)
@@ -670,6 +737,8 @@ def parse_args(argv=None):
         help="Turn off muPC variance scaling. Required for local_alm so its "
         "local derivatives match the stated augmented energy.",
     )
+    parser.add_argument("--split_seed", type=int, default=42)
+    parser.add_argument("--validation_fraction", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
         "--max_norm",
@@ -709,6 +778,17 @@ def main(argv=None) -> int:
         not np.isfinite(args.max_abs_batch_energy) or args.max_abs_batch_energy <= 0
     ):
         raise ValueError("max_abs_batch_energy must be finite and positive")
+    if (
+        args.epochs < 1
+        or args.batch_size < 1
+        or any(
+            cap is not None and cap < 1
+            for cap in (args.max_train_batches, args.max_test_batches)
+        )
+    ):
+        raise ValueError("Epochs, batch size and batch caps must be positive")
+    if not 0 < args.validation_fraction < 1:
+        raise ValueError("validation_fraction must be between zero and one")
     use_pc = args.mode == "pc"
     if args.solver != "spc":
         if not use_pc:
@@ -721,7 +801,7 @@ def main(argv=None) -> int:
     )
 
     n_devices = jax.device_count()
-    if args.batch_size % n_devices != 0:
+    if use_pc and args.batch_size % n_devices != 0:
         raise ValueError(
             f"--batch_size ({args.batch_size}) must be divisible by "
             f"n_devices ({n_devices})"
@@ -743,10 +823,11 @@ def main(argv=None) -> int:
     )
 
     if args.synthetic:
-        n_train = max(args.batch_size * (max_train_batches or 2), args.batch_size)
+        n_fit = args.batch_size * (max_train_batches or 2)
+        n_train = max(n_fit + 1, int(np.ceil(n_fit / (1 - args.validation_fraction))))
         n_test = max(args.batch_size * (max_test_batches or 1), args.batch_size)
         x_train, y_train, x_test, y_test = make_synthetic_dataset(
-            args.dataset, n_train=n_train, n_test=n_test, seed=args.seed
+            args.dataset, n_train=n_train, n_test=n_test, seed=args.split_seed
         )
         print(f"Synthetic {args.dataset}: train {x_train.shape} test {x_test.shape}")
     else:
@@ -754,6 +835,14 @@ def main(argv=None) -> int:
             args.dataset, cache_dir=args.data_dir
         )
         print(f"Loaded {args.dataset}: train {x_train.shape} test {x_test.shape}")
+
+    fit_idx, val_idx = split_indices(y_train, args.validation_fraction, args.split_seed)
+    x_val, y_val = x_train[val_idx], y_train[val_idx]
+    x_train, y_train = x_train[fit_idx], y_train[fit_idx]
+    mean, std = channel_stats(x_train)
+    for images in (x_train, x_val, x_test):
+        images -= mean
+        images /= std
 
     train_loader = ImageClassificationLoader(
         x_train,
@@ -764,7 +853,7 @@ def main(argv=None) -> int:
         augment=args.augment and not args.synthetic,
     )
     test_loader = ImageClassificationLoader(
-        x_test, y_test, args.batch_size, shuffle=False, seed=args.seed
+        x_test, y_test, args.batch_size, shuffle=False, drop_last=False
     )
     if len(train_loader) == 0:
         raise ValueError(
@@ -801,6 +890,8 @@ def main(argv=None) -> int:
         gaussian_precision=args.gaussian_precision,
         output_precision=args.output_precision,
         use_mupc=not args.disable_mupc,
+        logits_head=True,
+        mean_parameter_gradients=True,
     )
     train_loader, test_loader = wrap_loaders(
         train_loader,
@@ -811,6 +902,18 @@ def main(argv=None) -> int:
         max_test_batches=max_test_batches,
     )
 
+    def evaluation_loader(x, y):
+        loader = ImageClassificationLoader(
+            x, y, args.batch_size, shuffle=False, drop_last=False
+        )
+        return DropoutAwareLoader(
+            loader, structure, seed=args.split_seed, training=False
+        )
+
+    val_loader = evaluation_loader(x_val, y_val)
+    # Fixed, unaugmented training subset for detecting train/validation divergence.
+    probe_size = min(1024, len(x_train))
+    probe_loader = evaluation_loader(x_train[:probe_size], y_train[:probe_size])
     master_key = jax.random.PRNGKey(args.seed)
     graph_key, train_key, eval_key = jax.random.split(master_key, 3)
     params = initialize_params(structure, graph_key)
@@ -852,7 +955,34 @@ def main(argv=None) -> int:
     tag = f"{args.mode}_{args.dataset}_seed{args.seed}"
     if use_pc and args.solver != "spc":
         tag = f"pc_{args.solver}_{args.dataset}_seed{args.seed}"
+    split_file = metrics_dir / f"split_{tag}.npz"
+    if (
+        split_file.exists()
+        or (ckpt_dir / f"ckpt_{tag}.pkl").exists()
+        or (metrics_dir / f"metrics_{tag}.json").exists()
+        or (ckpt_dir / f"ckpt_{tag}_last.pkl").exists()
+    ):
+        raise FileExistsError(f"Run {tag} exists. Choose a fresh --output-dir.")
+    with split_file.open("xb") as handle:
+        np.savez(handle, train=fit_idx, validation=val_idx, mean=mean, std=std)
     config_record = {
+        "seed": args.seed,
+        "split_seed": args.split_seed,
+        "validation_fraction": args.validation_fraction,
+        "train_count": len(fit_idx),
+        "validation_count": len(val_idx),
+        "train_probe_count": probe_size,
+        "test_available": len(y_test),
+        "max_train_batches": max_train_batches,
+        "max_test_batches": max_test_batches,
+        "selection": "max_validation_accuracy_then_min_ce_then_earliest",
+        "evaluation": "feedforward",
+        "logits_head": True,
+        "mean_parameter_gradients": True,
+        "numpy_version": np.__version__,
+        "optax_version": optax.__version__,
+        "jax_version": jax.__version__,
+        "backend": jax.default_backend(),
         "mode": args.mode,
         "solver": args.solver if use_pc else None,
         "inference_config": dict(inference.config) if use_pc else None,
@@ -908,7 +1038,20 @@ def main(argv=None) -> int:
 
     train_energy_hist: list = []
     train_loss_hist: list = []
-    test_acc_hist: list = []
+    history_file = plot_dir / f"history_{tag}.json"
+    ckpt_file = ckpt_dir / f"ckpt_{tag}.pkl"
+    history = {
+        "epochs": [],
+        "train_energy": train_energy_hist,
+        "train_loss": train_loss_hist,
+    }
+    best_score = (-np.inf, -np.inf)
+
+    @jax.jit
+    def predict(weights, inputs):
+        state = compute_forward_pass(weights, structure, inputs, eval_key)
+        return state.nodes[structure.task_map["y"]].z_mu
+
     batch_values: list = []
     start = time.time()
 
@@ -923,6 +1066,7 @@ def main(argv=None) -> int:
         return value
 
     def epoch_callback(epoch_idx, cb_params, cb_structure, cb_config, cb_rng):
+        nonlocal best_score
         avg = float(sum(batch_values) / len(batch_values)) if batch_values else 0.0
         batch_values.clear()
         # Save before evaluation too: an evaluation failure must not lose an epoch.
@@ -940,26 +1084,30 @@ def main(argv=None) -> int:
         else:
             train_loss_hist.append(avg)
 
-        if use_pc:
-            metrics = evaluate_pcn_classification(
-                cb_params, cb_structure, test_loader, cb_rng
-            )
-        else:
-            metrics = evaluate_backprop(
-                cb_params, cb_structure, test_loader, cb_config, cb_rng
-            )
-        acc = float(metrics["accuracy"])
-        test_acc_hist.append(acc)
-        elapsed = time.time() - start
-        train_tag = "energy" if use_pc else "loss"
+        probe = evaluate_logits(predict, cb_params, probe_loader)
+        val = evaluate_logits(predict, cb_params, val_loader)
+        history["epochs"].append(epoch_idx + 1)
+        for split, metrics in (("train_probe", probe), ("validation", val)):
+            for field, value in metrics.items():
+                history.setdefault(f"{split}_{field}", []).append(value)
+        score = (val["accuracy"], -val["ce"])
+        if score > best_score:
+            best_score = score
+            history["best_epoch"] = epoch_idx + 1
+            save_checkpoint_atomic(ckpt_file, {**payload, "validation": val})
+        history_file.write_text(json.dumps(jsonable(history), indent=2))
         print(
-            f"  [epoch {epoch_idx + 1}/{args.epochs}] train_{train_tag}={avg:.4f}  "
-            f"test_acc={acc * 100:.2f}%  wall={elapsed:.1f}s"
+            f"  [epoch {epoch_idx + 1}/{args.epochs}] "
+            f"train_probe_acc={probe['accuracy']:.2%} train_probe_ce={probe['ce']:.4f} "
+            f"val_acc={val['accuracy']:.2%} val_ce={val['ce']:.4f} "
+            f"val_conf={val['confidence']:.2%} val_ece={val['ece15']:.4f} "
+            f"best_epoch={history['best_epoch']} wall={time.time() - start:.1f}s",
+            flush=True,
         )
-        return acc
+        return val["accuracy"]
 
     if use_pc:
-        trained_params, _, _ = train_pcn(
+        train_pcn(
             params,
             structure,
             train_loader,
@@ -972,7 +1120,7 @@ def main(argv=None) -> int:
             epoch_callback=epoch_callback,
         )
     else:
-        trained_params, _, _ = train_backprop(
+        train_backprop(
             params,
             structure,
             train_loader,
@@ -987,48 +1135,14 @@ def main(argv=None) -> int:
     train_seconds = time.time() - start
     print(f"Training completed in {train_seconds:.1f}s")
 
-    if test_acc_hist:
-        final_acc = test_acc_hist[-1]
-    elif use_pc:
-        final_acc = float(
-            evaluate_pcn_classification(
-                trained_params, structure, test_loader, eval_key
-            )["accuracy"]
-        )
-    else:
-        final_acc = float(
-            evaluate_backprop(
-                trained_params, structure, test_loader, train_config, eval_key
-            )["accuracy"]
-        )
-    print(f"Test accuracy: {final_acc * 100:.2f}%")
-
-    ckpt_file = ckpt_dir / f"ckpt_{tag}.pkl"
-    with open(ckpt_file, "wb") as handle:
-        pickle.dump(
-            {
-                "params": jax.device_get(trained_params),
-                "config": config_record,
-            },
-            handle,
-        )
-    print(f"Saved checkpoint to {ckpt_file}")
-
-    n_hist = len(test_acc_hist)
-    history = {
-        "epochs": list(range(1, n_hist + 1)),
-        "test_accuracy": test_acc_hist,
-        "train_energy": train_energy_hist if use_pc else [],
-        "train_loss": train_loss_hist if not use_pc else [],
-    }
-    history_file = plot_dir / f"history_{tag}.json"
-    with open(history_file, "w") as handle:
-        json.dump(jsonable(history), handle, indent=2)
-
-    plot_path = plot_dir / f"curves_{tag}.png"
-    if n_hist:
-        plot_curves(history, str(plot_path), tag)
-        print(f"Saved curves to {plot_path}")
+    with ckpt_file.open("rb") as handle:
+        selected = pickle.load(handle)
+    test = evaluate_logits(predict, selected["params"], test_loader)
+    print(
+        f"Selected epoch {selected['epoch']} | test n={test['count']}/{len(y_test)} "
+        f"accuracy={test['accuracy']:.2%} CE={test['ce']:.4f}"
+    )
+    plot_curves(history, str(plot_dir / f"curves_{tag}.png"), tag)
 
     final_metrics = {
         "mode": args.mode,
@@ -1038,7 +1152,11 @@ def main(argv=None) -> int:
         "train_seconds": train_seconds,
         "final_train_energy": train_energy_hist[-1] if train_energy_hist else None,
         "final_train_loss": train_loss_hist[-1] if train_loss_hist else None,
-        "test_accuracy": float(final_acc),
+        "best_epoch": selected["epoch"],
+        "validation": selected["validation"],
+        "test_accuracy": test["accuracy"],
+        "test": test,
+        "full_test": test["count"] == len(y_test),
         "config": config_record,
     }
     metrics_file = metrics_dir / f"metrics_{tag}.json"

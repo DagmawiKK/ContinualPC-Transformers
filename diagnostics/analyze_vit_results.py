@@ -100,7 +100,7 @@ _CONFIG_HEADER = {
     "synthetic": "synth",
 }
 
-_SKIP_CONFIG = {"mode", "dataset"}
+_SKIP_CONFIG = {"mode", "dataset", "seed"}
 
 
 def _mean_std(values: List[float]) -> Tuple[float, float]:
@@ -287,7 +287,10 @@ def _seed_sort_key(run: Dict[str, Any]) -> Tuple[int, Any]:
 
 
 def print_runs(runs: List[Dict[str, Any]], vary_keys: List[str]) -> str:
-    headers = ["Mode", "Dataset", "Seed", "Accuracy", "Time (s)", "Params"]
+    headers = [
+        "Mode", "Dataset", "Seed", "Epoch", "Val acc", "Test acc", "Test CE",
+        "Test N", "Time (s)", "Params",
+    ]
     headers.extend(_config_header(key) for key in vary_keys)
     rows = []
     ordered = sorted(
@@ -300,6 +303,8 @@ def print_runs(runs: List[Dict[str, Any]], vary_keys: List[str]) -> str:
         ),
     )
     for run in ordered:
+        validation = run.get("validation", {}).get("accuracy")
+        test = run.get("test", {})
         accuracy = run.get("test_accuracy")
         seconds = run.get("train_seconds")
         n_params = run.get("n_params")
@@ -307,7 +312,11 @@ def print_runs(runs: List[Dict[str, Any]], vary_keys: List[str]) -> str:
             str(run.get("mode")),
             str(run.get("dataset")),
             _fmt_cell(run.get("seed")),
+            _fmt_cell(run.get("best_epoch")),
+            "-" if validation is None else f"{validation:.2%}",
             "-" if accuracy is None else f"{float(accuracy) * 100:.1f}%",
+            _fmt_cell(test.get("ce")),
+            _fmt_cell(test.get("count")),
             "-" if seconds is None else f"{float(seconds):.0f}",
             "-" if n_params is None else f"{int(n_params):,}",
         ]
@@ -336,15 +345,16 @@ def plot_learning_curves(
     energy_plotted = False
     for tag, history in histories:
         epochs = history.get("epochs") or []
-        acc = history.get("test_accuracy") or []
+        split = "validation" if "validation_accuracy" in history else "test"
+        acc = history.get(f"{split}_accuracy") or []
         if epochs and acc:
-            axes[0].plot(epochs, [a * 100.0 for a in acc], label=tag)
+            axes[0].plot(epochs, [a * 100.0 for a in acc], label=f"{tag} ({split})")
         energy = history.get("train_energy") or []
         if epochs and energy:
             axes[1].plot(epochs, energy, label=tag)
             energy_plotted = True
     axes[0].set_xlabel("Epoch")
-    axes[0].set_ylabel("Test accuracy (%)")
+    axes[0].set_ylabel("Accuracy (%)")
     axes[0].set_title("PC vs Backprop: Accuracy")
     axes[0].grid(True)
     if any(axes[0].get_legend_handles_labels()[0]):

@@ -102,6 +102,16 @@ def compute_forward_pass(
     return state
 
 
+def _supervised_loss(state, targets, structure, loss_type):
+    output = structure.task_map["y"]
+    if loss_type == "cross_entropy" and structure.config.get("logits_head", False):
+        # Use the very same categorical energy and output weight as PC.
+        head = structure.nodes[output].node_info.energy
+        logits = state.nodes[output].z_mu
+        return jnp.mean(type(head).energy(targets, logits, head.config))
+    return compute_loss(state, targets, output, loss_type)
+
+
 def train_step_backprop(
     params: GraphParams,
     opt_state: optax.OptState,
@@ -129,7 +139,7 @@ def train_step_backprop(
 
     def loss_fn(p):
         state = compute_forward_pass(p, structure, batch, rng_key)
-        return compute_loss(state, batch["y"], structure.task_map["y"], loss_type)
+        return _supervised_loss(state, batch["y"], structure, loss_type)
 
     loss, grads = jax.value_and_grad(loss_fn)(params)
     updates, opt_state = optimizer.update(grads, opt_state, params)
@@ -612,7 +622,7 @@ def eval_step_backprop(
     predictions = state.nodes[output_node].z_mu
     targets = batch["y"]
 
-    loss = compute_loss(state, targets, output_node, loss_type)
+    loss = _supervised_loss(state, targets, structure, loss_type)
 
     # Compute accuracy (for classification)
     pred_labels = jnp.argmax(predictions, axis=-1)

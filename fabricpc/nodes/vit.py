@@ -15,6 +15,7 @@ default.
 
 from typing import Any, Dict, Optional, Tuple
 
+import jax
 import jax.numpy as jnp
 
 from fabricpc.core.activations import (
@@ -83,6 +84,23 @@ class WeightedCrossEntropyEnergy(CrossEntropyEnergy):
         weight = config.get("weight", 1.0) if config else 1.0
         return weight * CrossEntropyEnergy.grad_latent(z_latent, z_mu, config)
 
+
+class LogitsCrossEntropyEnergy(WeightedCrossEntropyEnergy):
+    """Weighted categorical energy on raw logits, including extreme mistakes."""
+
+    @staticmethod
+    def grad_latent(z_latent, z_mu, config=None):
+        cfg = config or {}
+        return -cfg.get("weight", 1.0) * jax.nn.log_softmax(
+            z_mu, axis=cfg.get("axis", -1)
+        )
+
+    @staticmethod
+    def energy(z_latent, z_mu, config=None):
+        costs = LogitsCrossEntropyEnergy.grad_latent(z_latent, z_mu, config)
+        return jnp.sum(z_latent * costs, axis=tuple(range(1, costs.ndim)))
+
+
 # MODEL BUILDER
 
 _DEFAULT_BLOCK_STD = 0.02
@@ -140,6 +158,8 @@ def create_vit_classifier(
     use_mupc: bool = True,
     weight_init: Optional[Dict[str, Any]] = None,
     head_init_std: Optional[float] = None,
+    logits_head: bool = False,
+    mean_parameter_gradients: bool = False,
 ) -> GraphStructure:
     """Build a PC-ViT image classifier graph.
 
@@ -170,6 +190,10 @@ def create_vit_classifier(
             "std": ...}`` for encoder-block dense weights. Default
             ``Normal(0.02)``; ``std`` applies to ``"normal"`` only. An
             unrecognised ``type`` raises rather than silently substituting.
+        logits_head: Return logits and compute weighted CE with log-softmax.
+            The default retains probability outputs for existing callers.
+        mean_parameter_gradients: Average PC parameter gradients over examples
+            before optimizer updates. Latent inference stays per example.
         head_init_std: Std of the classification head. Default ``1/sqrt(D)``.
             Must be positive so top-down PC force is non-zero.
         output_precision: Positive multiplier on the head's cross-entropy
@@ -381,8 +405,10 @@ def create_vit_classifier(
     head = Linear(
         shape=(num_classes,),
         name="classifier_head",
-        activation=SoftmaxActivation(),
-        energy=WeightedCrossEntropyEnergy(weight=float(output_precision)),
+        activation=IdentityActivation() if logits_head else SoftmaxActivation(),
+        energy=(
+            LogitsCrossEntropyEnergy if logits_head else WeightedCrossEntropyEnergy
+        )(weight=float(output_precision)),
         weight_init=NormalInitializer(std=head_std),
     )
     nodes.append(head)
@@ -416,6 +442,8 @@ def create_vit_classifier(
             "ln_eps": float(ln_eps),
             "gaussian_precision": float(gaussian_precision),
             "output_precision": float(output_precision),
+            "logits_head": logits_head,
+            "mean_parameter_gradients": mean_parameter_gradients,
             "use_mupc": bool(use_mupc),
             "num_patches": num_patches,
             "seq_len": seq_len,
